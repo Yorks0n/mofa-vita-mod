@@ -13,7 +13,7 @@ const WINDOW: usize = 8;
 pub enum SoundNeeded { Ready, Pending }
 pub(super) struct Job { key: String, name: String }
 pub(super) struct DecodedSound { key: String, result: Result<Arc<Pcm>> }
-pub(super) struct Demand { key: String, started: Instant }
+pub(super) struct Demand { key: String, started: Instant, retried: bool }
 
 fn bounded_stream(path: &Path) -> Result<Pcm> {
     let bytes = knife_platform_vita::audio_banks::read_encoded(path, ENCODED_LIMIT)?;
@@ -173,15 +173,34 @@ impl Assets {
             // indicates cancellation, never permission to consume its result.
             self.reset_sound_needed_context();
         }
-        self.sound_demand.get_or_insert_with(|| Demand { key: key.clone(), started: Instant::now() });
+        self.sound_demand.get_or_insert_with(|| Demand { key: key.clone(), started: Instant::now(), retried: false });
         if self.sound_demand.as_ref().is_some_and(|demand| demand.started.elapsed() >= Duration::from_secs(10)) {
             return self.sound_failed(key, "10 second decoder/admission deadline");
         }
         let Some(worker) = &self.sound_worker else { return self.sound_failed(key, "worker unavailable"); };
         let had_work = match worker.poll_needed(self.sound_context, &key) {
             WorkerPoll::Ready(decoded) => {
-                worker.release_needed(&key);self.sound_demand = None;
+                worker.release_needed(&key);
                 let transient = decoded.result.as_ref().is_err_and(Self::audio_allocation_failed);
+                let can_retry = transient
+                    && self.sound_demand.as_ref().is_some_and(|demand| demand.key == key && !demand.retried);
+                if can_retry {
+                    // Newlib's fixed heap can reject a 7-13 MiB contiguous PCM allocation due
+                    // to fragmentation even with ample aggregate headroom. Reclaim all idle CPU
+                    // caches to coalesce contiguous blocks and retry once before omitting.
+                    let freed = self.vita_trim_cpu_caches(usize::MAX);
+                    tracing::warn!(name=%key, freed_bytes=freed, "sound PCM allocation fragmented; trimmed idle CPU caches and retrying once");
+                    if let Some(demand) = &mut self.sound_demand {
+                        demand.retried = true;
+                    }
+                    let job = self.sound_job(name);
+                    if self.sound_worker.as_ref().is_some_and(BoundedWorker::is_running) {
+                        self.sound_worker.as_ref().unwrap().request_needed(self.sound_context, key, job);
+                        knife_perf::add(Metric::SoundDemandPending, 0, 1);
+                        return SoundNeeded::Pending;
+                    }
+                }
+                self.sound_demand = None;
                 let pcm = match decoded.result {
                     Ok(pcm) => Some(pcm),
                     Err(error) => {

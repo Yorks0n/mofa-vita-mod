@@ -174,7 +174,8 @@ impl SoundArchive {
             wave_items.insert(item_id, wave_idx);
             p += 8;
         }
-        let mut waves = Vec::with_capacity(wave_count);
+        let mut waves = Vec::new();
+        waves.try_reserve_exact(wave_count).context("allocating KSEMRG1 wave table")?;
         for _ in 0..wave_count {
             let codec = u8_(&data, p)?;
             let channels = u8_(&data, p + 1)?;
@@ -377,11 +378,16 @@ impl SoundArchive {
         }
         if let Some(kse) = &self.kse {
             const MAX_WAVE: usize = 8 * 1024 * 1024;
+            // Match decode_fwav_file_bounded: keep file-backed Vita wave PCM within the 16 MiB
+            // prepared-sound budget so giant ambience entries (e.g. seex16 / seed01) fail cleanly
+            // before allocating instead of OOM-aborting on the fixed newlib heap.
+            const MAX_FRAMES: usize = 2_000_000;
+            let frame_limit = if self.backing.is_some() { MAX_FRAMES } else { usize::MAX };
             let &wave_idx = kse.wave_items.get(&item).with_context(|| format!("KSEMRG1 item {item:#x} not found"))?;
             let w = kse.waves[wave_idx as usize];
             let payload = self.read_range(w.offset as usize, w.size as usize, MAX_WAVE)?;
             let mut pcm = if w.codec == 0 {
-                let mut pcm = crate::codec::decode_ogg_wave(&payload)?;
+                let mut pcm = crate::codec::decode_ogg_wave_bounded(&payload, frame_limit)?;
                 if w.sample_rate != 0 {
                     pcm.sample_rate = w.sample_rate;
                 }
@@ -391,6 +397,10 @@ impl SoundArchive {
                 let frame_bytes = ch * 2;
                 anyhow::ensure!(payload.len() % frame_bytes == 0, "KSEMRG1 PCM16 truncated");
                 let n = payload.len() / frame_bytes;
+                anyhow::ensure!(
+                    n <= frame_limit,
+                    "KSEMRG1 PCM16 output exceeds bounded decoder (frames={n}, limit={frame_limit})"
+                );
                 let mut frames = Vec::new();
                 frames.try_reserve_exact(n).context("KSEMRG1 PCM16 allocation")?;
                 if ch == 1 {

@@ -15,15 +15,27 @@ pub fn decode_stream_part(data: &[u8], from: usize, to: usize) -> Result<(usize,
 
 /// Decode an Ogg Opus wave sound (1.0x stereo gain, matching FWAV dual-pan contract).
 pub fn decode_ogg_wave(data: &[u8]) -> Result<Pcm> {
-    decode_ogg_part_scaled(data, 0, usize::MAX, 1.0).map(|(_, pcm)| pcm)
+    decode_ogg_part_scaled(data, 0, usize::MAX, 1.0, usize::MAX).map(|(_, pcm)| pcm)
+}
+
+/// Decode an Ogg Opus wave sound while enforcing a strict upper bound on decoded frames
+/// before any multi-megabyte PCM allocation takes place.
+pub fn decode_ogg_wave_bounded(data: &[u8], max_frames: usize) -> Result<Pcm> {
+    decode_ogg_part_scaled(data, 0, usize::MAX, 1.0, max_frames).map(|(_, pcm)| pcm)
 }
 
 /// Ogg granule positions count 48 kHz samples before pre-skip; the EOS granule trims encoder padding.
 fn decode_ogg_part(data: &[u8], from: usize, to: usize) -> Result<(usize, Pcm)> {
-    decode_ogg_part_scaled(data, from, to, STEREO_STREAM_GAIN)
+    decode_ogg_part_scaled(data, from, to, STEREO_STREAM_GAIN, usize::MAX)
 }
 
-fn decode_ogg_part_scaled(data: &[u8], from: usize, to: usize, stereo_gain: f32) -> Result<(usize, Pcm)> {
+fn decode_ogg_part_scaled(
+    data: &[u8],
+    from: usize,
+    to: usize,
+    stereo_gain: f32,
+    max_frames: usize,
+) -> Result<(usize, Pcm)> {
     use ogg::reading::PacketReader;
     let mut reader = PacketReader::new(std::io::Cursor::new(data));
     let head = reader.read_packet_expected().context("Ogg Opus header")?;
@@ -36,7 +48,8 @@ fn decode_ogg_part_scaled(data: &[u8], from: usize, to: usize, stereo_gain: f32)
     let serial = head.stream_serial();
     let tags = reader.read_packet_expected().context("Ogg Opus tags")?;
     ensure!(tags.stream_serial() == serial && tags.data.starts_with(b"OpusTags"), "missing OpusTags");
-    let mut packets = Vec::new();
+    // Pass 1: validate stream framing and EOS granule without retaining every packet on the heap.
+    // Retaining thousands of tiny packet Vecs before the output PCM allocation fragments fixed heaps.
     let mut samples = 0usize;
     let mut final_granule = None;
     while let Some(packet) = reader.read_packet()? {
@@ -48,7 +61,6 @@ fn decode_ogg_part_scaled(data: &[u8], from: usize, to: usize, stereo_gain: f32)
             ensure!(end >= pre_skip && end <= samples && end >= samples.saturating_sub(n), "invalid Opus EOS granule");
             final_granule = Some(end);
         }
-        packets.push((packet.data, n));
     }
     let end = final_granule.context("Ogg Opus stream is missing EOS")?;
     let keep = from.saturating_add(pre_skip);
@@ -56,16 +68,30 @@ fn decode_ogg_part_scaled(data: &[u8], from: usize, to: usize, stereo_gain: f32)
     if keep >= stop {
         return Ok((from, Pcm { sample_rate: 48_000, frames: Vec::new(), loop_range: None, mono: channels == 1 }));
     }
+    let expected = stop.saturating_sub(keep);
+    ensure!(
+        expected <= max_frames,
+        "Ogg Opus PCM output exceeds bounded decoder (frames={expected}, limit={max_frames})"
+    );
     let roll = keep.saturating_sub(48_000);
     let ch = if channels == 1 { opus::Channels::Mono } else { opus::Channels::Stereo };
     let mut dec = opus::Decoder::new(48_000, ch)?;
-    let mut buf = vec![0f32; 5760 * channels];
-    let mut frames = Vec::with_capacity(stop.saturating_sub(keep));
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(5760 * channels).context("Ogg Opus scratch buffer allocation")?;
+    buf.resize(5760 * channels, 0.0f32);
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(expected).context("Ogg Opus PCM allocation")?;
+
+    // Pass 2: stream packets directly into the pre-reserved PCM buffer.
+    let mut reader = PacketReader::new(std::io::Cursor::new(data));
+    let _ = reader.read_packet_expected().context("Ogg Opus header")?;
+    let _ = reader.read_packet_expected().context("Ogg Opus tags")?;
     let mut pos = 0usize;
-    for (packet, count) in packets {
+    while let Some(packet) = reader.read_packet()? {
         if pos >= stop { break; }
+        let count = opus::packet::get_nb_samples(&packet.data, 48_000)?;
         if pos + count <= roll { pos += count; continue; }
-        let n = dec.decode_float(&packet, &mut buf, false)?;
+        let n = dec.decode_float(&packet.data, &mut buf, false)?;
         ensure!(n == count, "Opus decoded sample count mismatch");
         let a = keep.clamp(pos, pos + n) - pos;
         let b = stop.clamp(pos, pos + n) - pos;
@@ -144,7 +170,9 @@ pub fn decode_nopus_part(data: &[u8], from: usize, to: usize) -> Result<(usize, 
     }
     let ch = if channels == 1 { opus::Channels::Mono } else { opus::Channels::Stereo };
     let mut dec = opus::Decoder::new(sample_rate, ch)?;
-    let mut buf = vec![0f32; 5760 * channels.max(1)];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(5760 * channels.max(1)).context("Nintendo Opus scratch buffer allocation")?;
+    buf.resize(5760 * channels.max(1), 0.0f32);
     let mut frames = Vec::new();
     while p + 8 <= end && pos < stop {
         let size = u32be(data, p)? as usize;
@@ -154,6 +182,9 @@ pub fn decode_nopus_part(data: &[u8], from: usize, to: usize) -> Result<(usize, 
         let n = dec.decode_float(packet, &mut buf, false)?;
         let (a, b) = (keep.clamp(pos, pos + n) - pos, stop.clamp(pos, pos + n) - pos);
         pos += n;
+        if b > a {
+            frames.try_reserve(b - a).context("Nintendo Opus PCM allocation")?;
+        }
         if channels == 1 {
             // nn::atk pans a mono stream to the centre with the sqrt curve: 1 / sqrt 2 on each side (voices
             // capture at 0.70 of their volume on the Switch)
@@ -249,9 +280,15 @@ mod tests {
             for cut in [0, 28, 60, data.len() - 1] {
                 assert!(super::decode_stream(&data[..cut]).is_err());
             }
-            let mut corrupt = data;
+            let mut corrupt = data.clone();
             *corrupt.last_mut().unwrap() ^= 1;
             assert!(super::decode_stream(&corrupt).is_err());
+
+            // Bounded wave decode enforces the frame ceiling before allocating output PCM.
+            let exact = super::decode_ogg_wave_bounded(&data, whole.frames.len()).unwrap();
+            assert_eq!(exact.frames.len(), whole.frames.len());
+            let err = super::decode_ogg_wave_bounded(&data, whole.frames.len() - 1).unwrap_err();
+            assert!(err.to_string().contains("exceeds bounded decoder"), "{err:#}");
         }
     }
 
