@@ -6365,6 +6365,15 @@ impl Ui {
         !matches!(self.screen, Screen::Game)
     }
 
+    /// Enter a story scene directly (used only when an explicit local stress-scene.txt trigger is present).
+    #[cfg(target_os = "vita")]
+    pub fn vita_enter_scene(&mut self, game: &mut Game, scene: usize) {
+        game.reset();
+        game.start_scene(scene, None);
+        self.screen = Screen::Game;
+        self.stack.clear();
+    }
+
     /// Observe ordinary UI tasks without changing a save, flag, or transition.
     #[cfg(target_os = "vita")]
     pub fn vita_diagnostic_state(&self) -> (String, u32, i32, String, u32, i32) {

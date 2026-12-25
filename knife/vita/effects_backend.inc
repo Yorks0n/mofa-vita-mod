@@ -3,7 +3,7 @@
 
 #include "material_variants.h"
 
-enum { EFFECT_SHADERS = 108, EFFECT_PUBLIC_SHADERS = 108, EFFECT_BLENDS = 10, EFFECT_VERTICES = 32760 };
+enum { EFFECT_SHADERS = 110, EFFECT_PUBLIC_SHADERS = 110, EFFECT_BLENDS = 10, EFFECT_VERTICES = 32760 };
 struct KvEffects {
     Block buffer, vertex_usse, fragment_usse, vertices, indices;
     SceGxmShaderPatcher *patcher;
@@ -34,8 +34,9 @@ enum { EFFECT_SHADER_SLOT_BYTES = sizeof(SceGxmShaderPatcherId) + sizeof(const S
     + EFFECT_BLENDS * OUTPUT_MODES * 7 * sizeof(const SceGxmProgramParameter *),
     EFFECT_TABLE_ADDED_BYTES = (EFFECT_SHADERS - 64) * EFFECT_SHADER_SLOT_BYTES };
 #if UINTPTR_MAX == UINT32_MAX
-_Static_assert(EFFECT_TABLE_ADDED_BYTES == 14608, "all-operation Vita program table growth");
+_Static_assert(EFFECT_TABLE_ADDED_BYTES == 15272, "all-operation Vita program table growth");
 #endif
+static int effect_grade_lut_shader(uint32_t shader) { return shader == 108 || shader == 109; }
 static int effect_chain_variant(uint32_t shader) { return (shader >= 32 && shader < 48) || shader == 57; }
 static int effect_normal_multiply(uint32_t shader) { return shader >= 58 && shader <= 63; }
 static int effect_full_material_shader(uint32_t shader) { return shader >= 54 && shader <= 56; }
@@ -350,7 +351,7 @@ static int effects_sampler_metadata(KvGxm *g, uint32_t shader, const SceGxmProgr
         const SceGxmProgramParameter *p = sceGxmProgramFindParameterByName(fs, samplers[unit]);
         if (p && (sceGxmProgramParameterGetCategory(p) != SCE_GXM_PARAMETER_CATEGORY_SAMPLER
             || sceGxmProgramParameterGetResourceIndex(p) != unit)) {
-            if (material_shader(shader) || effect_full_source_shader(shader) || effect_chain_variant(shader) || (shader >= 48 && shader <= 53) || effect_normal_multiply(shader)) {
+            if (material_shader(shader) || effect_full_source_shader(shader) || effect_chain_variant(shader) || (shader >= 48 && shader <= 53) || effect_normal_multiply(shader) || effect_grade_lut_shader(shader)) {
                 g->effects->optional_status[shader] = KV_BAD_ARGUMENT;
                 return disable_optional_shader(g, shader);
             }
@@ -439,20 +440,20 @@ int32_t kv_gxm_chain_pair_available(KvGxm *g, uint32_t first, uint32_t second) {
 }
 static int normal_multiply_admit(KvGxm *g);
 static int effects_optional_initialize(KvGxm *g) {
-    int status_by_shader[67] = {0};
-    const uint32_t optional[67] = {15, 17, 18, 19, 20, 21, 22, 23, 25, 26, 28, 29, 30, 31,
+    int status_by_shader[69] = {0};
+    const uint32_t optional[69] = {15, 17, 18, 19, 20, 21, 22, 23, 25, 26, 28, 29, 30, 31,
         49, 50, 51, 52, 53, 54, 55, 56,
         64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
-        76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 48, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107};
+        76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 48, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109};
     for (uint32_t i = 22; i < 46; ++i) status_by_shader[i] = KV_STATE;
     int available = kv_runtime_shader_available(11);
-    for (uint32_t i = 0; i < 67; ++i) {
+    for (uint32_t i = 0; i < 69; ++i) {
         if (!effect_candidate_enabled(optional[i], kv_render_options())) continue;
         available |= kv_runtime_shader_available(optional[i]);
     }
     if (available) {
         CHECK(g, effects_ensure(g));
-        for (uint32_t i = 0; i < 67; ++i) {
+        for (uint32_t i = 0; i < 69; ++i) {
             const uint32_t shader = optional[i];
             if (!effect_candidate_enabled(shader, kv_render_options())) continue;
             status_by_shader[i] = g->effects->optional_status[shader];
@@ -1242,7 +1243,7 @@ static int32_t draw_effect_inner(KvGxm *g, const KvEffectVertex *vertices, uint3
        generic fallback first, but this native guard keeps the public C entry
        safe for direct callers and for a compiler/cache rejection. */
     if (!effect_candidate_enabled(shader, kv_render_options())) return KV_STATE;
-    if (((shader >= 48 && shader <= 52) || shader == 30 || shader == 31 || effect_normal_multiply(shader) || effect_full_material_shader(shader) || effect_all_operation_shader(shader) || material_shader(shader))
+    if (((shader >= 48 && shader <= 52) || shader == 30 || shader == 31 || effect_normal_multiply(shader) || effect_full_material_shader(shader) || effect_all_operation_shader(shader) || material_shader(shader) || effect_grade_lut_shader(shader))
         && (!g->effects || !shader_capability_ready(g, shader))) return KV_STATE;
     if (shader == 27) {
         const int pair = chain_pair_index((uint32_t)params[0], (uint32_t)params[1]);

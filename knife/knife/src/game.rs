@@ -1376,7 +1376,18 @@ impl Game {
             self.text_cache.trim(0);
             self.vita_release_optional_render_targets(r);
         }
-        let result = self.assets.poll_image_needed(r, name, bake);
+        let mut result = self.assets.poll_image_needed(r, name, bake);
+        if matches!(result, crate::assets::ImageNeeded::Pending)
+            && (self.skip || self.skip_mode || self.seek_node)
+        {
+            let spin_until = std::time::Instant::now() + std::time::Duration::from_millis(4);
+            while matches!(result, crate::assets::ImageNeeded::Pending)
+                && std::time::Instant::now() < spin_until
+            {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                result = self.assets.poll_image_needed(r, name, bake);
+            }
+        }
         let result = if let crate::assets::ImageNeeded::Pressure(error) = result {
             self.vita_reclaim_resource_pressure(r);
             self.resource_event("allocation_retry", &error);
@@ -1750,11 +1761,14 @@ impl Game {
             if self.resource_command.is_some() {
                 // Resource latency must not advance story motions, text heads
                 // or transition clocks. Audio and the outer UI loop stay live.
-                self.sound.begin_frame(dt);
-                self.sound.end_frame();
-                self.sound.update();
                 self.retry_resource_command(r);
-                return;
+                if self.resource_command.is_some() {
+                    self.sound.begin_frame(dt);
+                    self.sound.end_frame();
+                    self.sound.update();
+                    return;
+                }
+                self.resource_pending = false;
             }
             self.resource_pending = false;
         }
@@ -9277,6 +9291,7 @@ impl Game {
     /// required by the current effect, or GPU owners pinned by recorded commands.
     fn vita_reclaim_resource_pressure(&mut self, renderer: &Renderer) {
         let released = self.vita_trim_pressure_caches();
+        renderer.clear_graded_bake_cache();
         let retired = renderer.vita_reclaim_idle();
         self.resource_event("pressure_reclaim", &format!(
             "optional_target_bytes={released} retirement_ok={}", retired.is_ok()));
@@ -9286,6 +9301,7 @@ impl Game {
     /// Recorded GPU owners remain pinned until the native retirement fence.
     pub(crate) fn vita_release_optional_render_targets(&mut self, renderer: &Renderer) -> usize {
         let released = self.vita_drop_optional_render_targets();
+        renderer.clear_graded_bake_cache();
         let _ = renderer.vita_reclaim_idle();
         released
     }
@@ -9335,6 +9351,7 @@ impl Game {
             self.assets.vita_warm_ui_sources(memory.heap_headroom as usize, allow_warm);
         }
         if gpu_pressure {
+            renderer.clear_graded_bake_cache();
             released += self.stage_ring.release(1) + self.canvas_ring.release(2);
             producer_reuse::ring_gauge(&self.stage_ring, &self.canvas_ring);
             let before = self.text_cache.bytes() + self.group_cache.bytes() + self.stage_prefix.bytes();

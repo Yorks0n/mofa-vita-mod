@@ -29,14 +29,14 @@
       "entries": 22156,
       "textures": 22148,
       "pixels": 2177550915,
-      "bytes": 2338344960
+      "bytes": 3335667712
     },
     {
       "name": "jallpachd",
       "entries": 11414,
       "textures": 11406,
       "pixels": 2101369183,
-      "bytes": 1713717248
+      "bytes": 419301376
     },
     {
       "name": "allui",
@@ -50,14 +50,14 @@
       "entries": 167,
       "textures": 163,
       "pixels": 37142208,
-      "bytes": 11249664
+      "bytes": 12120064
     },
     {
       "name": "allpachdml",
       "entries": 89,
       "textures": 85,
       "pixels": 31594776,
-      "bytes": 9041920
+      "bytes": 10119168
     },
     {
       "name": "parts",
@@ -69,7 +69,7 @@
   ],
   "statistics": {
     "files": 9571,
-    "bytes": 5028893820,
+    "bytes": 4733515148,
     "entries": 33900,
     "textures": 34849,
     "pixels": 4475146974
@@ -83,33 +83,33 @@
   "files": [
     {
       "path": "allpachdml.hed",
-      "bytes": 1160,
-      "sha256": "57a4d0c375f9f9551bf3af8c89bcddf98ebdb3d300e81ca3e4c6ef08192b730d"
+      "bytes": 1736,
+      "sha256": "d1c8eacc079d8ea19345f1fda42b9aeb6e3c58f61abce7b19c619f106737a95e"
     },
     {
       "path": "allpachdml.mrg",
-      "bytes": 9041920,
-      "sha256": "83029683fee4f469846c710bdebdd98fd35be19eb53e1ac9e1b104a25e92878f"
+      "bytes": 4954368,
+      "sha256": "32c8bef1daa02d35708663ae207faa29819214347bfcb16094a34b21ca020d1a"
     },
     {
       "path": "allpachdml.nam",
-      "bytes": 4640,
-      "sha256": "05aa8dc4a96d26b3afdf50cd58727fe91b25b98134f1ac43e4fe0b925b666ed2"
+      "bytes": 4608,
+      "sha256": "f5d7223440c33f71ce644cac043e469c71d3c201d576186edfd7ac70d1b87964"
     },
     {
       "path": "allpacml.hed",
-      "bytes": 1856,
-      "sha256": "9740b2b16f98ab864643e536f472e550648dcb5170b1d6c4cfb992579a7f8b96"
+      "bytes": 2672,
+      "sha256": "b8fb88b7b90c16411927b64fc0e02e77f789eadc161512b646018b7055c20228"
     },
     {
       "path": "allpacml.mrg",
-      "bytes": 11249664,
-      "sha256": "05ca1cede122abca8cdd7b87e14281157cb8961953317dc3b2ccea49be44f46b"
+      "bytes": 6035680,
+      "sha256": "039e94664522925fea3423361f949c55ac6eb50a19c479011ed3a12c51c9ef3f"
     },
     {
       "path": "allpacml.nam",
-      "bytes": 7424,
-      "sha256": "fbab4ac34ad2727c39a49f373fdcce482c374dc96b56d7cda8cbeda404cc1ed3"
+      "bytes": 7104,
+      "sha256": "facced48b8527f243277ca90daac52a8abea9248e60f147bb7edbc137690b12d"
     },
     {
       "path": "allscr.mrg",
@@ -119,17 +119,22 @@
     {
       "path": "allui.hed",
       "bytes": 568,
-      "sha256": "98257a5928a8a3bf908e4aa0647c84a15e83a106fccb443777e2bfa97f86403e"
+      "sha256": "4ca28543ee69c3a3cc7634e3475c7e68f8057fbb77ea6f689f60175743271795"
     },
     {
       "path": "allui.mrg",
-      "bytes": 147877888,
-      "sha256": "07446bc2b7a2ebe9cf2cb363f51d49ef33e391ab0a0d935546babeb4060f28e9"
+      "bytes": 31629312,
+      "sha256": "753d352141571f9ec92f2f1ec50f345ee31d46f884d4c91c47ec249afea14d81"
     },
     {
       "path": "allui.nam",
-      "bytes": 2272,
-      "sha256": "cceed947903dd3f8825746918484111e85117bae28e3dcca3c8d524273d7c334"
+      "bytes": 2240,
+      "sha256": "6a3c862a00f4bd744b3250b09e6f71b8a9564c5c4e1b35063287f584b6027fa7"
+    },
+    {
+      "path": "bgm.mrg",
+      "bytes": 130605251,
+      "sha256": "b07490dbeaece2ec90deb058eaa86453d8850cf2231f09e658f61aa4c723b77c"
     },
     {
       "path": "corp.tga",
@@ -148,48 +153,43 @@
     },
     {
       "path": "jallpac.hed",
-      "bytes": 602200,
-      "sha256": "fe5cc1a3b0706eb64572a8430d59a40fbb0035b07a9f216e2d34e1c6c0049758"
+      "bytes": 839276,
+      "sha256": "c4acf1abdf51214c457eedf93fcca824ede54e7f52b2b2bf3a4bdb25bcfb8a84"
     },
     {
       "path": "jallpac.mrg",
       "bytes": 1073741824,
-      "sha256": "eb62be1f6c101dba4567c2a50ccf0da10fb025432dee81b9dc2ad77806a501ab"
+      "sha256": "ca8d3f4ac162fbc95d21d2a9bab3eed26e251632a452fc9ecd83dd8dc0d390a4"
     },
     {
       "path": "jallpac.mrg.001",
-      "bytes": 1073741824,
-      "sha256": "eda150210f76adf99152babb3f64e66ca46d5cc9042d7303dd88db019d2df313"
-    },
-    {
-      "path": "jallpac.mrg.002",
-      "bytes": 190861312,
-      "sha256": "322c195a15e67a93023232ae885fd2c327d23d14f5cd54f45e4f93a023a3b1b8"
+      "bytes": 408946608,
+      "sha256": "96d2070b4d79bf0963e2716f3179a4a647ec06e25bfc7ced6bffffef2a5cfb4e"
     },
     {
       "path": "jallpac.nam",
-      "bytes": 2408800,
-      "sha256": "1361a1a0bc19d9a3c68157f8056079521f7bb0134a62e404b261675b12e29f9f"
+      "bytes": 2238048,
+      "sha256": "5f936389bd87f09a8c675f0ecceeed6e6e889e6d7f597550651ad33fb5695846"
     },
     {
       "path": "jallpachd.hed",
-      "bytes": 364768,
-      "sha256": "bff18135130a9faafdff19aa193fa7dca378b8ccafbf4e692ab85f480cc29859"
+      "bytes": 169844,
+      "sha256": "340adf75fc6551e8626f5092469fdbb132428a6e0e23bbddadd322cd02237718"
     },
     {
       "path": "jallpachd.mrg",
-      "bytes": 1073741824,
-      "sha256": "fdfaee740c1af34091bb7784249d31662cee6173ed8ca84c7c24172320f13079"
-    },
-    {
-      "path": "jallpachd.mrg.001",
-      "bytes": 639975424,
-      "sha256": "15b9fc530b19e005d1cbf2025eabe6dbe8f78f5785eaca814b5ed4af4ccf5cfd"
+      "bytes": 149140432,
+      "sha256": "fd42913fd178cb0e81d44bf265b0a296006c6a50939427b006b371809b8f34da"
     },
     {
       "path": "jallpachd.nam",
-      "bytes": 1459072,
-      "sha256": "a08866ada9c0690d3038e883bc6199afc3333edffccb841aededdec4bf918075"
+      "bytes": 452896,
+      "sha256": "405ac691ce2fd64fa7851f4bad9d180e7a13f17d571d347d09ef934b015c16a6"
+    },
+    {
+      "path": "kcov.bin",
+      "bytes": 1071648,
+      "sha256": "2b48a625f39e54d007578c5c0f3e260a9b84895870cb0230d19ee1a3f4f87a0b"
     },
     {
       "path": "language-profile.txt",
@@ -248,23 +248,28 @@
     },
     {
       "path": "savethumb.hed",
-      "bytes": 88312,
-      "sha256": "89173d57512f36ffc112d6cff8271824cfa2d3106c4ef20c6e0895b1f4341f67"
+      "bytes": 130448,
+      "sha256": "c9e324d7ae6fa2b01dd3665479052bc58228d0729918b9863be29e06a9b3b2a9"
     },
     {
       "path": "savethumb.mrg",
-      "bytes": 121810944,
-      "sha256": "9b535d98a88108bd3b7d7d671c4ad8564341bf825534c92daf3698b4b578f40b"
+      "bytes": 32958254,
+      "sha256": "0546dd5df64e4fe77b2111d6235aa2eca8ba8162d3972a2dcd60a4de4f21f9bb"
     },
     {
       "path": "savethumb.nam",
-      "bytes": 353248,
-      "sha256": "7003607b6624b0516b3f5ee2af371f5865f5565964b88cdeaf79998c75260a2f"
+      "bytes": 347840,
+      "sha256": "81f1bfbd313d78f9fb5359b66449694116b7298ac909afaec70ef6cbb76416d5"
     },
     {
       "path": "script_text.mrg",
       "bytes": 3498027,
       "sha256": "97e520efcd1e45bc3312ec36ce6d0f8e1a5c6af3d4451948b0f091bf9614f1c1"
+    },
+    {
+      "path": "se.mrg",
+      "bytes": 43056626,
+      "sha256": "1a6521e656783cfa2d4a8f6566c636bf91b18a4dc64dae33a572bdbb5428fd9f"
     },
     {
       "path": "shader/nexl_nxshader_add.bnsh",
@@ -47927,9 +47932,9 @@
       "sha256": "8274910571bf4f9801ef4636848c81de64dec74d4b098714cf1fd3652c491537"
     },
     {
-      "path": "witch.bfsar",
-      "bytes": 219087752,
-      "sha256": "3416c56c8b694a632b9da63cd9069dcab2a2294ff8170d201566bfdf8bf933b3"
+      "path": "voice.mrg",
+      "bytes": 273621091,
+      "sha256": "830f413456f64b49ea57111ee7ad5032c1fc11d59cbb073df4c1ed6c0ec1eb83"
     },
     {
       "path": "zc/arshanghaisonggbpro_lt.otf",
@@ -49042,8 +49047,7 @@
     }
   },
   "story_archive_volumes": {
-    "jallpac": 3,
-    "jallpachd": 2
+    "jallpac": 4
   },
   "r1_hot_native_entries": {
     "base_manifest_sha256": "1c3be60d96e261ce4312369981ddaefadb96d09951ac7d34f993782a6e0c3862",
@@ -49114,85 +49118,52 @@
     "source": "stream/M10.ogg"
   },
   "story_storage_resize": {
-    "source_manifest_sha256": "caa3afb3e52913f3634f24fa6365c61e1502fab7837712e585b834fb1caf9a00",
-    "scale": 0.7,
+    "scale": 1.0,
+    "mode": "hq-native-540p-pure-dxt-pruned-jallpachd",
     "archives": {
       "jallpac": {
-        "bytes": 2462375936,
-        "volumes": 3,
-        "entries": 75274,
-        "variants": 9483
+        "bytes": 3335667712,
+        "volumes": 4,
+        "entries": 99657,
+        "variants": 9483,
+        "pruned_originals": 0
       },
       "jallpachd": {
-        "bytes": 1772517376,
-        "volumes": 2,
-        "entries": 45595,
-        "variants": 6655
+        "bytes": 419301376,
+        "volumes": 1,
+        "entries": 15382,
+        "variants": 1185,
+        "pruned_originals": 10076
       },
       "allpacml": {
-        "bytes": 11272192,
+        "bytes": 12120064,
         "volumes": 1,
         "entries": 231,
-        "variants": 63
+        "variants": 63,
+        "pruned_originals": 0
       },
       "allpachdml": {
-        "bytes": 9058304,
+        "bytes": 10119168,
         "volumes": 1,
         "entries": 144,
-        "variants": 54
+        "variants": 54,
+        "pruned_originals": 0
       }
     }
   },
   "story_pvrtc_trial": {
-    "schema": "knife-pvrtc2-4bpp-candidate-v1",
-    "source_manifest_sha256": "030d9a670428de03c4a9c5cb88b127772ace6432365c3276d7dafa6b3a6ec316",
-    "scale": 1.0,
-    "format": "PVRTC2 4bpp",
-    "quality_gate": {
-      "alpha_rmse": 4,
-      "composite_rmse": 5,
-      "composite_p99": 24
-    },
-    "archives": {
-      "jallpac": {
-        "bytes": 2338344960,
-        "volumes": 3,
-        "entries": 75274
-      },
-      "jallpachd": {
-        "bytes": 1713717248,
-        "volumes": 2,
-        "entries": 45595
-      },
-      "allpacml": {
-        "bytes": 11249664,
-        "volumes": 1,
-        "entries": 231
-      },
-      "allpachdml": {
-        "bytes": 9041920,
-        "volumes": 1,
-        "entries": 144
-      }
-    },
-    "counts": {
-      "protected": 8723,
-      "quality": 37345,
-      "accepted": 11616,
-      "no_storage_saving": 8782,
-      "format_or_small": 12250
-    },
-    "tiles_checked": 78716
+    "disabled": true,
+    "reason": "replaced with single-pass native 540p perceptual BC1/BC3 DXT from lossless Switch HD source"
   },
   "pipeline_source": {
     "base": {
-      "path": "C:\\Users\\26241\\Desktop\\switch魔夜原数据包\\WITCH ON THE HOLY NIGHT v0 (010012A017F18000) (BASE).nsp",
+      "path": "C:\\Users\\26241\\Desktop\\switch\u9b54\u591c\u539f\u6570\u636e\u5305\\WITCH ON THE HOLY NIGHT v0 (010012A017F18000) (BASE).nsp",
       "bytes": 21380558096,
       "mtime_ns": 1670436333000000000,
       "edges": "6a4e63ae6a05f692c54b9faf930f927bbad58fba054fefaf96b275b4f84edc74"
     },
     "update": {
-      "path": "C:\\Users\\26241\\Desktop\\switch魔夜原数据包\\魔夜重制版-switch版\\魔法使之夜1.2升级档\\1.02补丁\\WITCH ON THE HOLY NIGHT v131072 (010012A017F18800) (UPD).nsp",
+      "path": "C:\\Users\\26241\\Desktop\\switch\u9b54\u591c\u539f\u6570\u636e\u5305\\\u9b54\u591c\u91cd\u5236\u7248-switch\u7248\\\u9b54\u6cd5\u4f7f\u4e4b\u591c1.2\u5347\u7ea7\u6863\\1.02\u8865\u4e01\\WITCH ON THE HOLY NIGHT v131072 (010012A017F18800) (UPD).nsp",
       "bytes": 19474192,
       "mtime_ns": 1791985106526859500,
       "edges": "dd43647fc95f82233e9f090b9a245754d6677f06662edd76e85093ea61ffed9d"
@@ -49223,5 +49194,6 @@
     "historical_encoder_corrections": true,
     "logo_policy": "merged RomFS movie scaled by existing compact_media settings",
     "hardware_tested": false
-  }
+  },
+  "v2_profile": "balanced-psv-speed-v2"
 }

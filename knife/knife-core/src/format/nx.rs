@@ -1,10 +1,18 @@
-//! `NXGX` (gzip) and `NXCX` (zlib) compressed wrappers.
+//! `NXGX` (gzip), `NXCX` (zlib), `NXZ4` (LZ4), and `NXZS` (Zstd) compressed wrappers.
 //!
-//! Header: magic (4), `u32` uncompressed size, `u32` compressed size, 4 bytes padding.
+//! Header: magic (4), `u32` uncompressed size, `u32` compressed size, `u32` flags
+//! (for `NXZ4`/`NXZS`, `flags & 3`: 0=raw, 1=field-planar DXT1, 2=field-planar DXT5).
 
 use std::io::Read;
 
 use anyhow::{Context, Result, bail, ensure};
+
+unsafe extern "C" {
+    fn kfast_lz4_decompress(src: *const u8, src_len: u32, dst: *mut u8, dst_cap: u32) -> i32;
+    fn kfast_zstd_decompress(src: *const u8, src_len: u32, dst: *mut u8, dst_cap: u32) -> i32;
+    fn kfast_unplanarize_dxt1(src: *const u8, dst: *mut u8, nblocks: u32);
+    fn kfast_unplanarize_dxt5(src: *const u8, dst: *mut u8, nblocks: u32);
+}
 
 pub const HEADER_LEN: usize = 16;
 
@@ -19,6 +27,8 @@ pub const DEFAULT_MAX_UNPACKED_BYTES: usize = if cfg!(target_os = "vita") {
 pub enum NxKind {
     Gzip,
     Zlib,
+    Lz4,
+    Zstd,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -26,12 +36,15 @@ pub struct Header {
     pub kind: NxKind,
     pub unpacked_len: u64,
     pub stored_len: u64,
+    pub flags: u32,
 }
 
 pub fn kind(data: &[u8]) -> Option<NxKind> {
     match data.get(..4)? {
         b"NXGX" => Some(NxKind::Gzip),
         b"NXCX" => Some(NxKind::Zlib),
+        b"NXZ4" => Some(NxKind::Lz4),
+        b"NXZS" => Some(NxKind::Zstd),
         _ => None,
     }
 }
@@ -48,12 +61,14 @@ pub fn header(data: &[u8]) -> Result<Option<Header>> {
     let bytes = data.get(..HEADER_LEN).context("truncated NX header")?;
     let unpacked_len = u64::from(u32::from_le_bytes(bytes[4..8].try_into().unwrap()));
     let compressed_len = u64::from(u32::from_le_bytes(bytes[8..12].try_into().unwrap()));
+    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
     Ok(Some(Header {
         kind,
         unpacked_len,
         stored_len: (HEADER_LEN as u64)
             .checked_add(compressed_len)
             .context("NX stored length overflow")?,
+        flags,
     }))
 }
 
@@ -86,6 +101,9 @@ pub fn decompress_bounded(data: &[u8], max_unpacked_bytes: usize) -> Result<Vec<
     if header.kind == NxKind::Zlib {
         return read_zlib_exact(body, unpacked);
     }
+    if matches!(header.kind, NxKind::Lz4 | NxKind::Zstd) {
+        return read_fast_exact(header.kind, body, unpacked, header.flags);
+    }
     // Cursor implements BufRead without speculative input reads. Limiting each
     // output read catches false declarations without allocating a bomb's output.
     let mut decoder = flate2::bufread::GzDecoder::new(std::io::Cursor::new(body));
@@ -96,6 +114,62 @@ pub fn decompress_bounded(data: &[u8], max_unpacked_bytes: usize) -> Result<Vec<
         "NX compressed length mismatch: declared {}, consumed {consumed}",
         body.len()
     );
+    Ok(out)
+}
+
+fn read_fast_exact(kind: NxKind, body: &[u8], unpacked: usize, flags: u32) -> Result<Vec<u8>> {
+    if unpacked == 0 {
+        ensure!(body.is_empty(), "non-empty compressed body for zero-length NX stream");
+        return Ok(Vec::new());
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(unpacked).context("allocating bounded NX output")?;
+    let src_len = u32::try_from(body.len()).context("NX compressed size exceeds u32")?;
+    let dst_cap = u32::try_from(unpacked).context("NX unpacked size exceeds u32")?;
+    let decoded = unsafe {
+        match kind {
+            NxKind::Lz4 => kfast_lz4_decompress(body.as_ptr(), src_len, raw.as_mut_ptr(), dst_cap),
+            NxKind::Zstd => kfast_zstd_decompress(body.as_ptr(), src_len, raw.as_mut_ptr(), dst_cap),
+            _ => unreachable!(),
+        }
+    };
+    ensure!(
+        decoded >= 0 && decoded as usize == unpacked,
+        "fast NX ({kind:?}) decode failed or length mismatch: declared {unpacked}, decoded {decoded}"
+    );
+    // SAFETY: C decompressor wrote exactly `unpacked` initialized bytes into `raw`.
+    unsafe { raw.set_len(unpacked); }
+
+    let planar = flags & 3;
+    if planar == 0 {
+        return Ok(raw);
+    }
+    // Field-planar DXT1 (1) / DXT5 (2) inside KIMG(32) + GXT header(data_off).
+    ensure!(
+        raw.len() >= 96 && &raw[..4] == b"KIMG" && &raw[32..36] == b"GXT\0",
+        "planar NX flag set on non-KIMG/GXT payload"
+    );
+    let data_off = u32::from_le_bytes(raw[44..48].try_into().unwrap()) as usize;
+    let hdr_len = 32usize.checked_add(data_off).context("GXT data_off overflow")?;
+    ensure!(hdr_len <= raw.len(), "GXT data_off exceeds payload");
+    let pix_len = raw.len() - hdr_len;
+    let bsz = if planar == 1 { 8usize } else { 16usize };
+    ensure!(pix_len % bsz == 0, "planar GXT pixel payload not block-aligned");
+    let nblocks = (pix_len / bsz) as u32;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(unpacked).context("allocating unplanarized GXT output")?;
+    out.extend_from_slice(&raw[..hdr_len]);
+    unsafe {
+        let src_ptr = raw.as_ptr().add(hdr_len);
+        let dst_ptr = out.as_mut_ptr().add(hdr_len);
+        if planar == 1 {
+            kfast_unplanarize_dxt1(src_ptr, dst_ptr, nblocks);
+        } else {
+            kfast_unplanarize_dxt5(src_ptr, dst_ptr, nblocks);
+        }
+        out.set_len(unpacked);
+    }
     Ok(out)
 }
 

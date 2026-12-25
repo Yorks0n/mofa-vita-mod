@@ -222,91 +222,159 @@ impl Decoded {
     }
 }
 
-/// Bounded staging cache for archive reads started on a worker thread. A deferred
-/// texture that has to re-read its bytes from the memory card blocked the main thread
-/// for 300-700 ms per image; this lets the read overlap the frames before it is sampled.
 #[cfg(target_os = "vita")]
-#[derive(Default)]
+struct StageJob {
+    key: u64,
+    archive: Arc<Archive>,
+    index: usize,
+    offset: usize,
+    len: usize,
+    direct: bool,
+}
+
+/// Bounded staging cache for archive reads served by a single persistent Core 1
+/// priority-queued I/O worker (demand ahead of prefetch, eliminating OS thread
+/// spawn storms and concurrent Memory Card / SD seek contention).
+#[cfg(target_os = "vita")]
 pub struct ByteStage {
     entries: std::sync::Mutex<std::collections::VecDeque<(u64, ByteView)>>,
     in_flight: std::sync::Mutex<std::collections::HashSet<u64>>,
+    queue: std::sync::Mutex<std::collections::VecDeque<StageJob>>,
+    wake: std::sync::Condvar,
+    done: std::sync::Condvar,
+    worker_started: std::sync::atomic::AtomicBool,
     bytes: std::sync::atomic::AtomicUsize,
     failures: std::sync::Mutex<std::collections::VecDeque<(u64, String)>>,
+}
+
+#[cfg(target_os = "vita")]
+impl Default for ByteStage {
+    fn default() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            wake: std::sync::Condvar::new(),
+            done: std::sync::Condvar::new(),
+            worker_started: std::sync::atomic::AtomicBool::new(false),
+            bytes: std::sync::atomic::AtomicUsize::new(0),
+            failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
 }
 
 #[cfg(target_os = "vita")]
 impl ByteStage {
     const CAP: usize = 24 * 1024 * 1024;
 
+    fn ensure_worker(self: &Arc<Self>) -> bool {
+        if self.worker_started.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        if self.worker_started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return true;
+        }
+        let stage = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("byte-stage-io".into())
+            .stack_size(256 * 1024)
+            .spawn(move || loop {
+                let job = {
+                    let mut q = stage.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.is_empty() {
+                        q = stage.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    q.pop_front().unwrap()
+                };
+                let StageJob { key, archive, index, offset, len, direct } = job;
+                knife_perf::add(Metric::StageStart, len as u64, 0);
+                let read = if len > Self::CAP {
+                    Err(anyhow::anyhow!("range output {len} exceeds byte-stage budget"))
+                } else if direct { archive.read_direct_range(index, offset, len) }
+                else { archive.read_uncompressed_range(index, offset, len) };
+                match read { Ok(bytes) => {
+                    let copy = Scope::new(Metric::StageVecArc);
+                    let arc = ByteView::owned(bytes);
+                    copy.finish(arc.len() as u64, 0);
+                    knife_perf::add(Metric::StageComplete, arc.len() as u64, 0);
+                    let size = arc.len();
+                    let mut entries = stage.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    entries.push_back((key, arc));
+                    let mut total = stage.bytes.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
+                    while total > Self::CAP {
+                        let Some((_, old)) = entries.pop_front() else { break };
+                        knife_perf::add(Metric::StageEvict, old.len() as u64, 0);
+                        total -= old.len();
+                        stage.bytes.fetch_sub(old.len(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    knife_perf::gauge_set(Gauge::StageReadyBytes, total as u64);
+                    stage.failures.lock().unwrap_or_else(|e| e.into_inner()).retain(|(old, _)| *old != key);
+                }, Err(read_error) => {
+                    let error = format!("{}:{index} offset={offset} len={len} direct={direct}: {read_error:#}",
+                        archive.name);
+                    tracing::warn!(%error, "bounded range read failed");
+                    let mut errors = stage.failures.lock().unwrap_or_else(|e| e.into_inner());
+                    errors.retain(|(old, _)| *old != key);
+                    while errors.len() >= 64 { errors.pop_front(); }
+                    errors.push_back((key, error));
+                    knife_perf::add(Metric::StageFailed, len as u64, 0);
+                }}
+                stage.in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                knife_perf::gauge_sub(Gauge::StageInflight, 1);
+                knife_perf::gauge_sub(Gauge::StageRequestedBytes, len as u64);
+                stage.done.notify_all();
+            });
+        if spawned.is_err() {
+            self.worker_started.store(false, std::sync::atomic::Ordering::Release);
+            false
+        } else {
+            true
+        }
+    }
+
     /// Queue a read unless it is already staged or in flight.
     pub fn request(self: &Arc<Self>, key: u64, archive: Arc<Archive>, index: usize,
         offset: usize, len: usize) {
-        self.request_kind(key, archive, index, offset, len, false);
+        self.request_kind(key, archive, index, offset, len, false, false);
     }
 
     fn request_kind(self: &Arc<Self>, key: u64, archive: Arc<Archive>, index: usize,
-        offset: usize, len: usize, direct: bool) {
+        offset: usize, len: usize, direct: bool, urgent: bool) {
         knife_perf::add(Metric::StageRequest, len as u64, 0);
         {
-            let entries = self.entries.lock().unwrap();
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if entries.iter().any(|(k, _)| *k == key) {
                 knife_perf::add(Metric::StageSkipReady, len as u64, 0);
                 return;
             }
         }
         {
-            let mut in_flight = self.in_flight.lock().unwrap();
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if !in_flight.insert(key) {
+                if urgent {
+                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = q.iter().position(|j| j.key == key) && pos > 0 {
+                        let job = q.remove(pos).unwrap();
+                        q.push_front(job);
+                    }
+                }
                 knife_perf::add(Metric::StageSkipFlight, len as u64, 0);
                 return;
             }
         }
+        if !self.ensure_worker() {
+            knife_perf::add(Metric::StageSpawnFailed, len as u64, 0);
+            self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            return;
+        }
         knife_perf::gauge_add(Gauge::StageInflight, 1);
         knife_perf::gauge_add(Gauge::StageRequestedBytes, len as u64);
-        let stage = Arc::clone(self);
-        let spawned = std::thread::Builder::new().name("byte stage".into()).spawn(move || {
-            knife_perf::add(Metric::StageStart, len as u64, 0);
-            let read = if len > Self::CAP {
-                Err(anyhow::anyhow!("range output {len} exceeds byte-stage budget"))
-            } else if direct { archive.read_direct_range(index, offset, len) }
-            else { archive.read_uncompressed_range(index, offset, len) };
-            match read { Ok(bytes) => {
-                let copy = Scope::new(Metric::StageVecArc);
-                let arc = ByteView::owned(bytes);
-                copy.finish(arc.len() as u64, 0);
-                knife_perf::add(Metric::StageComplete, arc.len() as u64, 0);
-                let size = arc.len();
-                let mut entries = stage.entries.lock().unwrap();
-                entries.push_back((key, arc));
-                let mut total = stage.bytes.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
-                while total > Self::CAP {
-                    let Some((_, old)) = entries.pop_front() else { break };
-                    knife_perf::add(Metric::StageEvict, old.len() as u64, 0);
-                    total -= old.len();
-                    stage.bytes.fetch_sub(old.len(), std::sync::atomic::Ordering::Relaxed);
-                }
-                knife_perf::gauge_set(Gauge::StageReadyBytes, total as u64);
-                stage.failures.lock().unwrap_or_else(|e| e.into_inner()).retain(|(old, _)| *old != key);
-            }, Err(read_error) => {
-                let error = format!("{}:{index} offset={offset} len={len} direct={direct}: {read_error:#}",
-                    archive.name);
-                tracing::warn!(%error, "bounded range read failed");
-                let mut errors = stage.failures.lock().unwrap_or_else(|e| e.into_inner());
-                errors.retain(|(old, _)| *old != key);
-                while errors.len() >= 64 { errors.pop_front(); }
-                errors.push_back((key, error));
-                knife_perf::add(Metric::StageFailed, len as u64, 0);
-            }}
-            stage.in_flight.lock().unwrap().remove(&key);
-            knife_perf::gauge_sub(Gauge::StageInflight, 1);
-            knife_perf::gauge_sub(Gauge::StageRequestedBytes, len as u64);
-        });
-        if spawned.is_err() {
-            knife_perf::add(Metric::StageSpawnFailed, len as u64, 0);
-            knife_perf::gauge_sub(Gauge::StageInflight, 1);
-            knife_perf::gauge_sub(Gauge::StageRequestedBytes, len as u64);
-            self.in_flight.lock().unwrap().remove(&key);
+        let job = StageJob { key, archive, index, offset, len, direct };
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if urgent { q.push_front(job); } else { q.push_back(job); }
         }
+        self.wake.notify_one();
     }
 
     pub fn trim_lru(&self, need:usize) -> usize {
@@ -332,21 +400,23 @@ impl ByteStage {
     }
 
     fn load_kind(self:&Arc<Self>,key:u64,archive:Arc<Archive>,index:usize,offset:usize,len:usize,direct:bool)->Result<ByteView> {
-        self.request_kind(key,archive,index,offset,len,direct);
-        let started=std::time::Instant::now();
+        self.request_kind(key,archive,index,offset,len,direct,true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Some(bytes)=self.take(key){return Ok(bytes);}
-            let active=self.in_flight.lock().map_err(|_|anyhow::anyhow!("byte-stage lock poisoned"))?.contains(&key);
-            if !active {
+            let mut in_flight = self.in_flight.lock().map_err(|_|anyhow::anyhow!("byte-stage lock poisoned"))?;
+            if !in_flight.contains(&key) {
+                drop(in_flight);
                 if let Some(bytes)=self.take(key){return Ok(bytes);}
                 if let Some((_, error))=self.failures.lock().unwrap_or_else(|e|e.into_inner()).iter().find(|(old,_)|*old==key) {
                     anyhow::bail!("byte-stage read failed: {error}");
                 }
                 anyhow::bail!("byte-stage read failed key={key:016x} entry={index}");
             }
-            anyhow::ensure!(started.elapsed()<std::time::Duration::from_secs(10),
-                "byte-stage wait deadline (10s) key={key:016x} entry={index}; active read retained");
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                anyhow::bail!("byte-stage wait deadline (10s) key={key:016x} entry={index}; active read retained");
+            };
+            let _ = self.done.wait_timeout(in_flight, remaining.min(std::time::Duration::from_millis(50)));
         }
     }
 
@@ -568,12 +638,40 @@ impl Assets {
             .map(|(i, im)| (im.name.to_ascii_uppercase(), i))
             .collect();
         let scenes = SceneArchive::parse(&knife_assets::read(romfs.join("allscr.mrg")).context("reading allscr.mrg")?)?;
+        #[cfg(target_os = "vita")]
+        if let Ok(raw) = knife_assets::read(romfs.join("kcov.bin")) {
+            let decoded = if raw.starts_with(b"NXZ4") || raw.starts_with(b"NXZS") {
+                knife_core::format::nx::decompress(&raw).ok()
+            } else {
+                Some(raw)
+            };
+            if let Some(bytes) = decoded {
+                match knife_core::format::kcov::KcovTable::parse(&bytes) {
+                    Ok(table) => {
+                        let count = table.len();
+                        knife_core::format::kcov::install_global(table);
+                        tracing::info!(entries = count, "loaded universal KCOV sparse coverage table");
+                    }
+                    Err(error) => tracing::warn!("ignoring invalid kcov.bin: {error:#}"),
+                }
+            }
+        }
         let script_text = knife_assets::read(romfs.join("script_text.mrg")).context("reading script_text.mrg")?;
-        let sar_name = if build == Build::Witch { "witch.bfsar" } else { "knife1.bfsar" };
+        let sar_name = if build == Build::Witch && knife_assets::exists(romfs.join("se.mrg")) {
+            "se.mrg"
+        } else if build == Build::Witch {
+            "witch.bfsar"
+        } else {
+            "knife1.bfsar"
+        };
         #[cfg(target_os = "vita")]
         let sar = SoundArchive::open_file(&romfs.join(sar_name)).with_context(|| format!("opening bounded {sar_name}"))?;
         #[cfg(not(target_os = "vita"))]
-        let sar = SoundArchive::parse(knife_assets::read(romfs.join(sar_name)).with_context(|| format!("reading {sar_name}"))?)?;
+        let sar = if sar_name == "se.mrg" {
+            SoundArchive::open_file(&romfs.join(sar_name)).with_context(|| format!("opening {sar_name}"))?
+        } else {
+            SoundArchive::parse(knife_assets::read(romfs.join(sar_name)).with_context(|| format!("reading {sar_name}"))?)?
+        };
         let allui = Arc::new(Archive::open(romfs, &w("allui"))?);
         let languages = Self::sysmes_file(&allui, build).map_or(1, |d| sysmes_u32(&d, 0).unwrap_or(1).max(1) as usize);
         let language_profile = crate::languages::Profile::load(romfs)?;
@@ -657,7 +755,7 @@ impl Assets {
         {
             let archives = a.image_archives();
             let source_cache = a.atlas_cache.clone();
-            a.image_worker = match knife_platform_vita::image_worker::BoundedWorker::new(8, 2,
+            a.image_worker = match knife_platform_vita::image_worker::BoundedWorker::new(12, 4,
                 move |job: ImageJob| {
                     let bake_probe=if job.motion { Some(Scope::new(Metric::MotionVariantDecode)) }
                         else { job.rebake.then(||Scope::new(Metric::BakeRebuild)) };
@@ -670,7 +768,7 @@ impl Assets {
                         return Some(Decoded {demanded:job.demanded,key:job.key,name:job.name,strip:job.strip,pixels});
                     }
                     if knife_perf::optimizations::enabled(knife_perf::optimizations::SHARED_ATLAS) {
-                        let pixels = Self::decode_source(&source_cache,&archives,&job.name,job.grade,job.strip,
+                        let pixels = Self::decode_source(&source_cache,&archives,None,&job.name,job.grade,job.strip,
                             Some((PREFETCH_ENCODED_CAP,PREFETCH_RGBA_CAP)),true);
                         return Some(Decoded {demanded:job.demanded,key:job.key,name:job.name,strip:job.strip,pixels});
                     }
@@ -911,7 +1009,7 @@ impl Assets {
         }
         #[cfg(target_os = "vita")]
         let pixels = if knife_perf::optimizations::enabled(knife_perf::optimizations::SHARED_ATLAS) {
-            Self::decode_source(&self.atlas_cache,&self.hd_archives(),&name,grade,self.strip(&name),None,false)
+            Self::decode_source(&self.atlas_cache,&self.hd_archives(),Some(&self.allpac),&name,grade,self.strip(&name),None,false)
         } else { Self::decode_pixels(&self.hd_archives(),&name,grade,self.strip(&name)) };
         #[cfg(not(target_os = "vita"))]
         let pixels = Self::decode_pixels(&self.hd_archives(), &name, grade, self.strip(&name));
@@ -999,6 +1097,27 @@ impl Assets {
             return Some(i.clone());
         }
         #[cfg(target_os = "vita")]
+        if grade.cpu()
+            && !grade.raw
+            && r.sprite_graded_shader_available()
+            && r.grade_lut_shader_available()
+            && !self.has_exact_graded_variant(&name, grade)
+        {
+            let base = self.image_graded(r, &name, Bake::NONE)?;
+            let graded = Arc::new(Image {
+                tex: knife_render::GpuTexture::with_grade_params(&base.tex, grade.gpu_params()),
+                width: base.width,
+                height: base.height,
+                center_x: base.center_x,
+                center_y: base.center_y,
+                level: base.level,
+                no_shake: base.no_shake,
+            });
+            self.image_cache.touch(&key);
+            self.images.insert(key, Some(graded.clone()));
+            return Some(graded);
+        }
+        #[cfg(target_os = "vita")]
         let prefetched = {
             let start = std::time::Instant::now();
             let result=match self.image_worker.as_ref().map(|worker|worker.take_for(&key)) {
@@ -1018,7 +1137,7 @@ impl Assets {
         let start = std::time::Instant::now();
         #[cfg(target_os = "vita")]
         let pixels = if knife_perf::optimizations::enabled(knife_perf::optimizations::SHARED_ATLAS) {
-            Self::decode_source(&self.atlas_cache,&self.image_archives(),&name,grade,self.strip(&name),None,false)
+            Self::decode_source(&self.atlas_cache,&self.image_archives(),Some(&self.allpac),&name,grade,self.strip(&name),None,false)
         } else { Self::decode_pixels(&self.image_archives(),&name,grade,self.strip(&name)) };
         #[cfg(not(target_os = "vita"))]
         let pixels = Self::decode_pixels(&self.image_archives(), &name, grade, self.strip(&name));
@@ -1278,9 +1397,17 @@ impl Assets {
             self.image_graded(r, name, *bake);
         }
         if let Some(worker) = &self.image_worker {
+            let gpu_lut = r.sprite_graded_shader_available() && r.grade_lut_shader_available();
             for (name, bake) in wanted.iter().take(32) {
-                if self.image_cached(name, *bake) { continue; }
-                let (name, grade, key) = Self::image_key(name, *bake);
+                let effective_bake = if gpu_lut && bake.cpu() && !bake.raw
+                    && !self.has_exact_graded_variant(&name.to_ascii_uppercase(), *bake)
+                {
+                    Bake::NONE
+                } else {
+                    *bake
+                };
+                if self.image_cached(name, effective_bake) { continue; }
+                let (name, grade, key) = Self::image_key(name, effective_bake);
                 let strip = self.strip(&name);
                 if !worker.request(key.clone(), ImageJob { initial:None,demanded:false,rebake:false,motion:false,key,name,grade,strip }) { break; }
             }
@@ -1298,7 +1425,10 @@ impl Assets {
             let (resolved, grade, _) = Self::image_key(name, *bake);
             if resolved.starts_with(THUMB) { return None; }
             let (archive, original) = Self::primary_image_locator(&archives, &resolved)?;
-            let index = Self::story_variant(&archive, original, grade, self.strip(&resolved)).unwrap_or(original);
+            let strip = self.strip(&resolved);
+            let index = Self::story_variant(&archive, original, grade, strip)
+                .or_else(|| if grade.cpu() && !grade.raw { Self::story_variant(&archive, original, Bake::NONE, strip) } else { None })
+                .unwrap_or(original);
             Some((archive, index))
         };
         let (selected, immediate_count) = atlas_cache::select_transition_sources(immediate.iter().filter_map(resolve),
@@ -1450,8 +1580,25 @@ impl Assets {
     }
 
     #[cfg(target_os = "vita")]
+    pub(super) fn has_exact_graded_variant(&self, name: &str, grade: Bake) -> bool {
+        let strip = self.strip(name);
+        if name.starts_with(THUMB) {
+            return Self::native_preview_locator(self.save_thumbs.as_slice(), name, grade, strip).is_some();
+        }
+        let archives = self.image_archives();
+        let Some((archive, index)) = Self::primary_image_locator(&archives, name) else {
+            return false;
+        };
+        Self::story_variant(&archive, index, grade, strip).is_some()
+    }
+
+    #[cfg(target_os = "vita")]
     pub fn vita_preview_opaque(&self, name: &str, grade: Bake) -> bool {
-        Self::native_preview_locator(self.save_thumbs.as_slice(), name, grade, self.strip(name))
+        let strip = self.strip(name);
+        Self::native_preview_locator(self.save_thumbs.as_slice(), name, grade, strip)
+            .or_else(|| if grade.grade != 0 {
+                Self::native_preview_locator(self.save_thumbs.as_slice(), name, Bake::NONE, strip)
+            } else { None })
             .is_some_and(|(_, _, opaque)| opaque)
     }
 
@@ -1574,8 +1721,27 @@ impl Assets {
     }
 
     #[cfg(target_os = "vita")]
-    fn decode_source(cache: &atlas_cache::AtlasCache, archives: &[Arc<Archive>], name: &str,
-        grade: Bake, strip: Option<(usize, usize)>, cap: Option<(usize,usize)>, worker_progress:bool) -> Result<Pixels> {
+    fn kcov_plan(archive: &Archive, index: usize, _logical: [u32; 2], physical: [u32; 2]) -> Option<knife_render::SparseCoveragePlan> {
+        let table = knife_core::format::kcov::global()?;
+        let (entry, rects) = table.lookup(&archive.name, index)?;
+        if entry.physical != physical {
+            return None;
+        }
+        let opaque = (entry.kind & 2 != 0 && entry.opaque_rect[2] > entry.opaque_rect[0] && entry.opaque_rect[3] > entry.opaque_rect[1])
+            .then_some(entry.opaque_rect);
+        if rects.is_empty() && opaque.is_none() {
+            return None;
+        }
+        Some(knife_render::SparseCoveragePlan::Kcov(knife_render::KcovPlan {
+            physical: entry.physical,
+            rects,
+            opaque,
+        }))
+    }
+
+    #[cfg(target_os = "vita")]
+    fn decode_source(cache: &atlas_cache::AtlasCache, archives: &[Arc<Archive>], allpac: Option<&Arc<Archive>>,
+        name: &str, grade: Bake, strip: Option<(usize, usize)>, cap: Option<(usize,usize)>, worker_progress:bool) -> Result<Pixels> {
         let (archive, index, variant) = if let Some((archive, index, _)) =
             Self::native_preview_locator(archives, name, grade, strip) {
             (archive, index, Some(index))
@@ -1603,6 +1769,23 @@ impl Assets {
             cache.whole(archive.clone(), index)?
         };
         if worker_progress {knife_platform_vita::image_worker::resource_state::image_phase(knife_platform_vita::image_worker::resource_state::Phase::Decode);}
+        // Cross-archive KRED redirect (e.g., jallpachd CG reusing byte-identical jallpac pixels with HD logical size).
+        if data.len() >= 16 && &data[0..4] == b"KRED" {
+            let target_idx = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+            let log_w = u32::from_le_bytes(data[8..12].try_into().unwrap());
+            let log_h = u32::from_le_bytes(data[12..16].try_into().unwrap());
+            let target_archive = allpac.cloned()
+                .or_else(|| archives.iter().find(|a| a.name == "jallpac").cloned())
+                .context("KRED redirect target archive jallpac unavailable")?;
+            let target_data = cache.whole(target_archive.clone(), target_idx)?;
+            let mut pixels = Self::prebaked_story_gxt(target_data, target_archive, target_idx, name)?;
+            match &mut pixels {
+                Pixels::GxtNative { logical, .. } => *logical = [log_w, log_h],
+                Pixels::StoryTiles(tiles, _) => tiles.logical = [log_w, log_h],
+                _ => {}
+            }
+            return Ok(pixels);
+        }
         if variant.is_some() {
             Self::prebaked_story_gxt(data, archive, index, name)
         } else {
@@ -1648,7 +1831,11 @@ impl Assets {
         let tiles = image.tiles.iter().enumerate().map(|(i, &tile)| {
             let (interior, crop) = story_gxt::tile_rects(image.physical, image.columns, i as u32);
             let label = format!("{name}/tile{i}");
-            Ok(knife_render::StoryGxtTile { tex: register(tile, tile.size, &label)?,
+            let mut tex = register(tile, tile.size, &label)?;
+            if let Some(plan) = Self::kcov_plan(&archive, tile.index, tile.size, tile.size) {
+                tex = knife_render::GpuTexture::with_sparse_coverage(tex, plan);
+            }
+            Ok(knife_render::StoryGxtTile { tex,
                 interior: normalize(interior), crop: normalize(crop) })
         }).collect::<Result<Vec<_>>>()?;
         Ok(knife_render::GpuTexture::with_story_tiles(fallback, tiles))
@@ -1669,9 +1856,11 @@ impl Assets {
             // candidates, using the original envelope already read for decode.
             let live_coverage = if knife_perf::optimizations::enabled(knife_perf::optimizations::LIVE_ALPHA_COVERAGE)
                 || knife_perf::optimizations::enabled(knife_perf::optimizations::GROUP_OPAQUE_MASK) {
-                archive.entries().get(index).and_then(|entry| {
-                    knife_render::SparseCoveragePlan::live_alpha_source(&archive.name, index,
-                        &entry.name, logical, physical, &encoded, knife_platform_vita::image::sha256_hex)
+                Self::kcov_plan(&archive, index, logical, physical).or_else(|| {
+                    archive.entries().get(index).and_then(|entry| {
+                        knife_render::SparseCoveragePlan::live_alpha_source(&archive.name, index,
+                            &entry.name, logical, physical, &encoded, knife_platform_vita::image::sha256_hex)
+                    })
                 })
             } else { None };
             return Ok(Pixels::GxtNative {
@@ -1833,7 +2022,7 @@ impl Assets {
         };
         #[cfg(target_os = "vita")]
         let sparse = match &pixels {
-            Pixels::GxtNative { live_coverage: Some(plan), .. } => Some(*plan),
+            Pixels::GxtNative { live_coverage: Some(plan), .. } => Some(plan.clone()),
             Pixels::GxtNative { encoded, archive, index, logical, physical, .. } if name == "IMG0436" => {
                 let entry = archive.entries().get(*index).map_or("", |entry| entry.name.as_str());
                 let candidate = sparse_source::candidate(knife_platform_vita::audit::ASSET_MANIFEST,
@@ -2071,7 +2260,8 @@ impl Assets {
                     Rc::new(move || cache.range(archive.clone(), index, offset, len))
                 };
                 let tex = if let Some(metadata) = member.gxt {
-                    r.defer_gxt_indexed(member.logical, member.physical, len, metadata,
+                    let unpacked_len = 32 + 64 + metadata.payload_bytes.next_multiple_of(16);
+                    r.defer_gxt_indexed(member.logical, member.physical, unpacked_len.max(len), metadata,
                         member.name, load, extract_native_gxt)?
                 } else {
                     let (logical, physical, encoding) = (member.logical, member.physical, member.encoding);
@@ -2146,7 +2336,7 @@ impl Assets {
         let data = archive.read(i)?;
 
         if compact::is_atlas(&data) {
-            for (name, image) in compact::parse_atlas(&data)? {
+            for (name, raw_image) in compact::parse_atlas_raw(&data)? {
                 #[cfg(target_os = "vita")]
                 if name == "help_key" {
                     out.push((name.to_string(), replace_help_key_ps(r)?));
@@ -2157,21 +2347,36 @@ impl Assets {
                     out.push((name.to_string(), replace_conf_manual0_ps(r)?));
                     continue;
                 }
+                let decoded_owned = if knife_core::format::nx::kind(raw_image).is_some() {
+                    Some(knife_core::format::nx::decompress(raw_image)?)
+                } else if raw_image.len() == 16 && &raw_image[0..4] == b"KREF" {
+                    let ref_i = u32::from_le_bytes(raw_image[4..8].try_into().unwrap()) as usize;
+                    let ref_off = u32::from_le_bytes(raw_image[8..12].try_into().unwrap()) as usize;
+                    let ref_len = u32::from_le_bytes(raw_image[12..16].try_into().unwrap()) as usize;
+                    Some(archive.read_direct_range(ref_i, ref_off, ref_len)?)
+                } else {
+                    None
+                };
+                let image: &[u8] = decoded_owned.as_deref().unwrap_or(raw_image);
                 #[cfg(target_os = "vita")]
                 {
                     let metadata = compact::parse(image)?;
                     // Each handle keeps an archive locator, not the encoded image. A GPU miss
                     // rereads the NX entry into bounded scratch and extracts just this KIMG.
-                    let offset = (image.as_ptr() as usize)
+                    let offset = (raw_image.as_ptr() as usize)
                         .checked_sub(data.as_ptr() as usize)
                         .context("KATL image precedes atlas entry")?;
-                    anyhow::ensure!(offset.checked_add(image.len()).is_some_and(|end| end <= data.len()),
+                    anyhow::ensure!(offset.checked_add(raw_image.len()).is_some_and(|end| end <= data.len()),
                         "KATL image outside atlas entry");
-                    let len = image.len();
+                    let len = raw_image.len();
                     let archive = Arc::clone(archive);
                     if shared_atlas {
                         let cache = Arc::clone(&self.atlas_cache);
-                        let load = Rc::new(move || cache.range(archive.clone(), i, offset, len));
+                        let load: Rc<dyn Fn() -> Result<ByteView>> = if decoded_owned.is_some() {
+                            Rc::new(move || Ok(ByteView::owned(archive.read_direct_range(i, offset, len)?)))
+                        } else {
+                            Rc::new(move || cache.range(archive.clone(), i, offset, len))
+                        };
                         let tex = if metadata.encoding == compact::Encoding::GxtNativeUnorm {
                             r.defer_gxt_shared(metadata.logical, metadata.size, image,
                                 name, load, extract_native_gxt)?
@@ -2941,6 +3146,93 @@ mod compact_image_tests {
         let mut wrong = data;
         wrong[24..28].copy_from_slice(&2u32.to_le_bytes());
         assert!(super::decode_image(&wrong).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires live V2 packed assets in KNIFE_V2_LIVE_ASSETS"]
+    fn v2_live_pack_end_to_end() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("KNIFE_V2_LIVE_ASSETS").expect("set KNIFE_V2_LIVE_ASSETS"),
+        );
+        assert!(knife_assets::mount(&root).unwrap(), "MOFAPAK1 2-volume mount failed");
+        // 1. Language profile + Japanese add-on binding
+        let profile = crate::languages::Profile::load(&root).unwrap().unwrap();
+        assert!(profile.japanese.is_some(), "language-ja.mrg failed to bind to V2 manifest");
+        // 2. KCOV universal coverage table
+        let kcov_raw = knife_assets::read(root.join("kcov.bin")).unwrap();
+        let kcov = knife_core::format::kcov::KcovTable::parse(&kcov_raw).unwrap();
+        assert!(kcov.len() > 35_000, "unexpected KCOV entry count: {}", kcov.len());
+        // 3. se.mrg KSEMRG1 Opus + PCM16 SFX & stream records
+        let sar = knife_audio::bfsar::SoundArchive::open_file(&root.join("se.mrg")).unwrap();
+        assert_eq!(sar.sound_count(), 10_386);
+        let mut decoded_waves = 0usize;
+        let mut decoded_streams = 0usize;
+        for id in 0..sar.sound_count() {
+            if let Ok(st) = sar.stream_sound(id) {
+                assert!(!st.path.is_empty());
+                decoded_streams += 1;
+            } else if decoded_waves < 30
+                && let Ok(pcm) = sar.load_wave_sound_id(0x0100_0000 | (id as u32))
+            {
+                assert!(!pcm.frames.is_empty() && pcm.sample_rate > 0);
+                decoded_waves += 1;
+            }
+        }
+        assert_eq!(decoded_streams, 9470, "all 9470 stream records must survive in se.mrg");
+        assert_eq!(decoded_waves, 30, "must decode 30 real SFX waves from se.mrg");
+        // 4. KHD2 jallpac (KDP1 + NXZ4 + NXZS) + jallpachd (KRED) + savethumb + allui (KREF + NXZ4)
+        let jp = knife_core::format::archive::Archive::open_file_with_limits(
+            &root, "jallpac", knife_core::format::archive::ArchiveLimits::VITA,
+        ).unwrap();
+        let mut kdp_checked = 0usize;
+        for (i, e) in jp.entries().iter().enumerate() {
+            if e.name.starts_with("KQT") && e.stored_bytes_exact > 0 {
+                let decoded = jp.read(i).unwrap();
+                let img = knife_core::format::compact::parse(&decoded).unwrap();
+                assert_eq!(img.encoding, knife_core::format::compact::Encoding::GxtNativeUnorm);
+                kdp_checked += 1;
+                if kdp_checked >= 25 { break; }
+            }
+        }
+        assert_eq!(kdp_checked, 25);
+        let hd = knife_core::format::archive::Archive::open_file_with_limits(
+            &root, "jallpachd", knife_core::format::archive::ArchiveLimits::VITA,
+        ).unwrap();
+        let mut kred_found = 0usize;
+        for (i, e) in hd.entries().iter().enumerate() {
+            if e.name.starts_with("KQ") && !e.name.starts_with("KQT") && e.stored_bytes_exact == 16 {
+                let d = hd.read(i).unwrap();
+                if d.starts_with(b"KRED") {
+                    let tidx = u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize;
+                    let target = jp.read(tidx).unwrap();
+                    assert!(target.starts_with(b"KIMG") || target.starts_with(b"KQTL"));
+                    kred_found += 1;
+                    if kred_found >= 10 { break; }
+                }
+            }
+        }
+        assert_eq!(kred_found, 10, "jallpachd KRED redirects must resolve in jallpac");
+        let st = knife_core::format::archive::Archive::open_file_with_limits(
+            &root, "savethumb", knife_core::format::archive::ArchiveLimits::VITA,
+        ).unwrap();
+        let thumb0 = st.read(0).unwrap();
+        assert!(knife_core::format::compact::parse(&thumb0).is_ok());
+        let ui = knife_core::format::archive::Archive::open_file_with_limits(
+            &root, "allui", knife_core::format::archive::ArchiveLimits::VITA,
+        ).unwrap();
+        let en = ui.find_stem("TITLE_PARTS_EN").unwrap();
+        let zc = ui.find_stem("TITLE_PARTS_ZC").unwrap();
+        for idx in [en, zc] {
+            let raw = ui.read(idx).unwrap();
+            let items = knife_core::format::compact::parse_atlas_raw(&raw).unwrap();
+            assert!(!items.is_empty());
+            let first = items[0].1;
+            let off = first.as_ptr() as usize - raw.as_ptr() as usize;
+            let decoded = ui.read_direct_range(idx, off, first.len()).unwrap();
+            assert!(knife_core::format::compact::parse(&decoded).is_ok());
+        }
+        println!("LIVE V2 RUST GATE PASS: kcov={} streams={} waves={} kdp={} kred={}",
+            kcov.len(), decoded_streams, decoded_waves, kdp_checked, kred_found);
     }
 }
 

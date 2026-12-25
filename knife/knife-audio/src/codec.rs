@@ -13,8 +13,17 @@ pub fn decode_stream_part(data: &[u8], from: usize, to: usize) -> Result<(usize,
     if data.starts_with(b"OggS") { decode_ogg_part(data, from, to) } else { decode_nopus_part(data, from, to) }
 }
 
+/// Decode an Ogg Opus wave sound (1.0x stereo gain, matching FWAV dual-pan contract).
+pub fn decode_ogg_wave(data: &[u8]) -> Result<Pcm> {
+    decode_ogg_part_scaled(data, 0, usize::MAX, 1.0).map(|(_, pcm)| pcm)
+}
+
 /// Ogg granule positions count 48 kHz samples before pre-skip; the EOS granule trims encoder padding.
 fn decode_ogg_part(data: &[u8], from: usize, to: usize) -> Result<(usize, Pcm)> {
+    decode_ogg_part_scaled(data, from, to, STEREO_STREAM_GAIN)
+}
+
+fn decode_ogg_part_scaled(data: &[u8], from: usize, to: usize, stereo_gain: f32) -> Result<(usize, Pcm)> {
     use ogg::reading::PacketReader;
     let mut reader = PacketReader::new(std::io::Cursor::new(data));
     let head = reader.read_packet_expected().context("Ogg Opus header")?;
@@ -64,7 +73,7 @@ fn decode_ogg_part(data: &[u8], from: usize, to: usize) -> Result<(usize, Pcm)> 
             let scale = gain * std::f32::consts::FRAC_1_SQRT_2;
             frames.extend(buf[a..b].iter().map(|&v| [v * scale; 2]));
         } else {
-            let scale = gain * STEREO_STREAM_GAIN;
+            let scale = gain * stereo_gain;
             frames.extend(buf[a * 2..b * 2].as_chunks::<2>().0.iter().map(|v| [v[0] * scale, v[1] * scale]));
         }
         pos += n;

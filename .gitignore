@@ -11,11 +11,15 @@ __pycache__/
 *.exe
 *.dll
 *.so
+*.dylib
 *.suprx
 *.skprx
 *.elf
 *.map
 *.psp2dmp
+*.pak
+*.mrg
+stress-scene.txt
 /saves/
 /savedata/
 .env

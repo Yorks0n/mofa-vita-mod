@@ -159,6 +159,7 @@ impl SparseCoveragePlan {
             Self::Img0436 => optimizations::enabled(SPARSE_COVERAGE),
             Self::Live(LiveAlphaCoverage(id)) => optimizations::enabled(LIVE_ALPHA_COVERAGE)
                 && (!LIVE_PLANS[id].extended || optimizations::enabled(COVERAGE_MATERIALS)),
+            Self::Kcov(plan) => !plan.rects.is_empty() && optimizations::enabled(LIVE_ALPHA_COVERAGE),
             Self::OpaqueMask(_) => false,
         }
     }
@@ -216,18 +217,25 @@ pub(super) fn opaque_group_mask(q: &Quad, target: [u32; 2], white: &TexRef) -> b
     { return false; }
     let Some([l, t, r, b]) = covering_rect(q.pos, target) else { return false; };
     if std::sync::Arc::ptr_eq(&q.tex, white) { return q.tex.native.content_version.get() == 0; }
-    let Some(SparseCoveragePlan::OpaqueMask(OpaqueGroupMask(id))) = q.tex.sparse_coverage else {
-        return false;
+    let (source_physical, source_rect) = match q.tex.sparse_coverage {
+        Some(SparseCoveragePlan::OpaqueMask(OpaqueGroupMask(id))) => {
+            let source = &OPAQUE_MASKS[id];
+            (source.physical, source.rect)
+        }
+        Some(SparseCoveragePlan::Kcov(plan)) => {
+            let Some(rect) = plan.opaque else { return false; };
+            (plan.physical, rect)
+        }
+        _ => return false,
     };
-    let source = &OPAQUE_MASKS[id];
-    if q.tex.physical_size() != source.physical || q.tex.native.srgb
+    if q.tex.physical_size() != source_physical || q.tex.native.srgb
         || q.tex.native.content_version.get() != 0 || !q.tex.story_tiles.is_empty()
         || !q.tex.native.deferred.as_ref().is_some_and(|d|
             matches!(&d.kind, DeferredKind::GxtAltered { info, .. }
-                if info.format == GxtFormat::Dxt5 && info.layout == 0xa000_0000))
+                if matches!(info.format, GxtFormat::Dxt5 | GxtFormat::Dxt1) && info.layout == 0xa000_0000))
     { return false; }
-    let [w, h] = source.physical.map(f64::from);
-    let [x0, y0, x1, y1] = source.rect.map(f64::from);
+    let [w, h] = source_physical.map(f64::from);
+    let [x0, y0, x1, y1] = source_rect.map(f64::from);
     // Check edges, not just pixel centres, plus two texels for bilinear taps
     // and interpolation rounding on the F32 native vertex path.
     (-l * w / (r - l)) >= x0 + 2.
@@ -271,6 +279,31 @@ pub(super) fn rectangles(q: &Quad, plan: SparseCoveragePlan, scale: [f32; 2],
         || q.uv != [[0., 0.], [1., 0.], [1., 1.], [0., 1.]]
         || q.pos.iter().flatten().any(|v| !v.is_finite())
     { return None; }
+
+    if let SparseCoveragePlan::Kcov(kcov) = plan {
+        if kcov.rects.is_empty() {
+            return None;
+        }
+        let immutable_bc3 = q.tex.native.deferred.as_ref().is_some_and(|deferred| {
+            matches!(&deferred.kind, DeferredKind::GxtAltered { info, .. }
+                if info.format == GxtFormat::Dxt5 && info.layout == 0xa000_0000)
+        });
+        if !transparent_is_identity(q, fetch)
+            || !immutable_bc3
+            || q.tex.native.srgb
+            || !q.tex.story_tiles.is_empty()
+            || q.tex.physical_size() != kcov.physical
+        {
+            return None;
+        }
+        let [[l, t], [r, t1], [r1, b], [l1, b1]] = q.pos;
+        let wide_enough = |start: f32, end: f32, axis: usize| {
+            (f64::from(end) - f64::from(start)).abs() * f64::from(scale[axis]) * 2.
+                >= f64::from(kcov.physical[axis])
+        };
+        return (l == l1 && r == r1 && t == t1 && b == b1 && wide_enough(l, r, 0) && wide_enough(t, b, 1))
+            .then_some(kcov.rects);
+    }
 
     if let SparseCoveragePlan::Live(LiveAlphaCoverage(id)) = plan {
         let source = &LIVE_PLANS[id];

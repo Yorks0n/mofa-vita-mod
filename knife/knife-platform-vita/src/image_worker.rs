@@ -79,6 +79,7 @@ impl<J, R> Shared<J, R> {
 pub struct BoundedWorker<J, R> {
     shared: Arc<Shared<J, R>>,
     pending_limit: usize,
+    ready_limit: usize,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -152,7 +153,7 @@ impl<J: Send + 'static, R: Send + 'static> BoundedWorker<J, R> {
                 }
                 if report_image { resource_state::image(Phase::Stopped,"",0,usize::MAX,0); }
             })?;
-        Ok(Self { shared, pending_limit, thread: Some(thread) })
+        Ok(Self { shared, pending_limit, ready_limit, thread: Some(thread) })
     }
 
     /// Change language/context or the small ordered working window. Dropped
@@ -242,9 +243,13 @@ impl<J: Send + 'static, R: Send + 'static> BoundedWorker<J, R> {
             state.claimed.insert(key.clone(),id);
             state.pending.push_front(Request {key:key.clone(),context,id,job});
         }
-        // At most one real demand is outstanding. Everything else here is an
-        // optional prefetch result, whose payload may be safely released.
-        state.ready.retain(|r|r.key==key);self.shared.wake.notify_all();true
+        // Evict speculative ready entries only when the ready queue is full,
+        // preserving warm prefetched sprites whenever a slot is available.
+        while state.ready.len() >= self.ready_limit {
+            let Some(pos) = state.ready.iter().position(|r| r.key != key) else { break };
+            state.ready.remove(pos);
+        }
+        self.shared.wake.notify_all();true
     }
     pub fn poll_needed(&self,context:u64,key:&str)->WorkerPoll<R> {
         let Some(mut state)=self.shared.try_lock()else{return WorkerPoll::Pending};

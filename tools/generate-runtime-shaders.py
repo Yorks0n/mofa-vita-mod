@@ -28,6 +28,13 @@ lines.append(f'#define KNIFE_RUNTIME_NORMAL_MULTIPLY_SHA256 "{hashlib.sha256(can
 lines.append("static const char knife_runtime_normal_multiply_source[] =\n")
 for line in candidate_data.decode("utf-8").splitlines(keepends=True):
     lines.append("    " + json.dumps(line, ensure_ascii=True) + "\n")
+lines.append("    ;\n")
+grade_lut = ROOT / "knife/vita/shaders/grade_lut.cg"
+grade_lut_data = grade_lut.read_bytes()
+lines.append(f'#define KNIFE_RUNTIME_GRADE_LUT_SHA256 "{hashlib.sha256(grade_lut_data).hexdigest()}"\n')
+lines.append("static const char knife_runtime_grade_lut_source[] =\n")
+for line in grade_lut_data.decode("utf-8").splitlines(keepends=True):
+    lines.append("    " + json.dumps(line, ensure_ascii=True) + "\n")
 lines.append("    ;\n#endif\n")
 generated = "".join(lines)
 parser = argparse.ArgumentParser(description=__doc__)

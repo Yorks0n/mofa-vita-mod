@@ -274,4 +274,17 @@ mod tests {
         let mut reader = Chunked(b"123456789");
         assert_eq!(read_crc(&mut reader, 9, &mut [0; BUFFER_BYTES]).unwrap(), 0xcbf43926);
     }
+
+    #[test]
+    #[ignore = "requires live V2 packed assets in KNIFE_V2_LIVE_ASSETS"]
+    fn v2_live_startup_asset_check() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("KNIFE_V2_LIVE_ASSETS").expect("set KNIFE_V2_LIVE_ASSETS"),
+        );
+        let (report, banks) = check_assets_with_audio(&root).expect("V2 startup asset_check failed");
+        let counts = banks.expect("voice.mrg/bgm.mrg missing").counts();
+        assert_eq!(counts[0] + counts[1], 9471);
+        println!("LIVE V2 STARTUP ASSET CHECK PASS: {} files, {} read_bytes, audio_banks={:?}",
+            report.files, report.read_bytes, counts);
+    }
 }

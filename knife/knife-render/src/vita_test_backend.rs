@@ -95,6 +95,8 @@ pub enum EffectShader {
     PsGroup6 = 105,
     PsGroup8 = 106,
     PsGroup14 = 107,
+    GradeLut = 108,
+    SpriteGraded = 109,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectBlend {

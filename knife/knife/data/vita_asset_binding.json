@@ -1,12 +1,12 @@
 {
   "schema": "mofa-compiled-asset-binding-v1",
-  "manifest_sha256": "e47f39cf6268f60f89054bf89c793db75efc2ec3febdedde0825288ae99b8082",
+  "manifest_sha256": "0ff42c8b529c97e019e132aa2b09a65fd460bef590c785f242984256ddafae30",
   "manifest": "knife/knife/data/vita-540p-assets.json",
   "generated": {
-    "knife/knife-platform-vita/src/asset_profile_540p.rs": "7bd207cd773c768b68320fb985fc8947c9114b78794dc410238dbf386fbeda9f",
-    "knife/knife/data/vita_atlas_index_540p.rs": "7a408608cc1feb8424980c9c79b7ac185743d3198c2e1e52079a9ea7e1e48f8a",
-    "knife/knife/data/vita_stream_index_540p.txt": "7b34fc2b3e94adb5d8dcb344e934cd73ba2f94bcfc789aa0b5d030aa86332542"
+    "knife/knife-platform-vita/src/asset_profile_540p.rs": "4759131d676eb8554cfcf9dbb1080d27923b33946858cc542a7801405960551c",
+    "knife/knife/data/vita_atlas_index_540p.rs": "a30f3e4a8ef2854caa904b5c1038d00c84a36f52b8f3b20cc472041dc1890b7a",
+    "knife/knife/data/vita_stream_index_540p.txt": "0800bd7bea378d5e932c7dac5feb63e397c6a5d6150e96422f20948dce51d479"
   },
   "physical_layout": "ux0:data/WitchontheHolyNight/assets",
-  "audio_layout": "voice.mrg + bgm.mrg"
+  "audio_layout": "voice.mrg + bgm.mrg + se.mrg"
 }

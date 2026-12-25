@@ -404,6 +404,59 @@ impl Bake {
         };
         (((x - 127.5) * k + 127.5).clamp(0.0, 255.0)) / 255.0
     }
+
+    /// Parameters `[row_v, is_grey, bright_bias, contrast_k]` for the Vita GPU 1D LUT shaders
+    /// (`fs_grade_lut` ID 108 and `fs_sprite_graded` ID 109).
+    #[cfg(any(target_os = "vita", test))]
+    pub fn gpu_params(&self) -> [f32; 4] {
+        let row = usize::try_from(self.grade)
+            .ok()
+            .filter(|&m| m < WITCH_TABLE.len())
+            .unwrap_or(0);
+        let is_grey = if row != 0 && params(row as i32).is_some_and(|p| p.grey) {
+            1.0
+        } else {
+            0.0
+        };
+        let bright_bias = self.bright - 1.0;
+        let c = self.contrast;
+        let contrast_k = if c <= 1.0 {
+            (c * 200.0 + 55.0) / 255.0
+        } else {
+            let t = c * 100.0 - 100.0;
+            (t / (127.5 - t) * 127.5 + 127.5) * (1.0 / 127.5)
+        };
+        [(row as f32 + 0.5) / 128.0, is_grey, bright_bias, contrast_k]
+    }
+}
+
+/// Build the `256 x 128` RGBA8 GPU 1D LUT texture (`128 KiB`) for the active game's 83 STEC grades.
+/// Row `0` is identity; rows `1..83` store per-channel UNORM8 `channels(p, [x, x, x])` for `x = 0..255`.
+/// Brightness/contrast (`SNX2`/`SNX3`) are applied analytically in the fragment shader after LUT lookup.
+#[cfg(any(target_os = "vita", test))]
+pub fn build_gpu_lut_rgba8() -> Vec<u8> {
+    let table = if crate::assets::witch() { &WITCH_TABLE } else { &TABLE };
+    let mut rgba = vec![0u8; 256 * 128 * 4];
+    for x in 0..256usize {
+        let off = x * 4;
+        rgba[off] = x as u8;
+        rgba[off + 1] = x as u8;
+        rgba[off + 2] = x as u8;
+        rgba[off + 3] = 255;
+    }
+    for (mode, entry) in table.iter().enumerate().skip(1) {
+        let p = params_entry(entry);
+        let row_off = mode * 256 * 4;
+        for x in 0..256usize {
+            let out = channels(&p, [x as f32; 3]);
+            let off = row_off + x * 4;
+            rgba[off] = unorm_byte(out[0] / 255.0);
+            rgba[off + 1] = unorm_byte(out[1] / 255.0);
+            rgba[off + 2] = unorm_byte(out[2] / 255.0);
+            rgba[off + 3] = 255;
+        }
+    }
+    rgba
 }
 
 /// Whether STEC `mode` changes the image (modes 2..=82 with parameters; 0 and 1 do not go through here).

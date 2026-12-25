@@ -1,0 +1,41 @@
+// Runtime-compiled GPU 1D LUT color grading + SNX2/SNX3 brightness/contrast.
+// Separate source file keeps effects.cg and all 85 offline GXP shaders valid.
+// tex0 = source UNORM8 texture; tex1 = 256x128 RGBA8 WITCH_TABLE 1D LUT.
+// tu.params = (row_v, is_grey, bright_bias, contrast_k).
+struct FragmentInput {
+    float2 uv : TEXCOORD0;
+    float4 color : TEXCOORD1;
+};
+struct TargetUniforms { float4 params; float4 params2; };
+uniform TargetUniforms tu;
+uniform sampler2D tex0 : TEXUNIT0;
+uniform sampler2D tex1 : TEXUNIT1;
+
+float3 apply_grade_lut(float3 rgb) {
+    float3 graded = rgb;
+    if (tu.params.y > 0.5) {
+        float gv = dot(rgb, float3(54.0 / 256.0, 183.0 / 256.0, 19.0 / 256.0));
+        graded = tex2D(tex1, float2(gv * (255.0 / 256.0) + (0.5 / 256.0), tu.params.x)).rgb;
+    } else if (tu.params.x > 0.0) {
+        float r = tex2D(tex1, float2(rgb.r * (255.0 / 256.0) + (0.5 / 256.0), tu.params.x)).r;
+        float g = tex2D(tex1, float2(rgb.g * (255.0 / 256.0) + (0.5 / 256.0), tu.params.x)).g;
+        float b = tex2D(tex1, float2(rgb.b * (255.0 / 256.0) + (0.5 / 256.0), tu.params.x)).b;
+        graded = float3(r, g, b);
+    }
+    float3 t = clamp(graded + tu.params.z, 0.0, 1.0);
+    return clamp((t - 0.5) * tu.params.w + 0.5, 0.0, 1.0);
+}
+
+// ID 108: Render-to-texture bake pass (straight alpha preserved, matches Switch pre_alter).
+float4 fs_grade_lut(FragmentInput i) : COLOR {
+    float4 s = tex2D(tex0, i.uv);
+    return float4(apply_grade_lut(s.rgb), s.a);
+}
+
+// ID 109: Single-pass graded plain sprite draw (zero extra VRAM, premultiplied output).
+float4 fs_sprite_graded(FragmentInput i) : COLOR {
+    float4 s = tex2D(tex0, i.uv);
+    float3 rgb = apply_grade_lut(s.rgb);
+    float a = s.a * i.color.a;
+    return float4(rgb * i.color.rgb * a, a);
+}

@@ -8,6 +8,8 @@ pub mod bntx_decode;
 pub mod cff;
 pub mod compact;
 pub mod gxt_decode;
+pub mod kcov;
+pub mod kdp;
 pub mod mzp;
 pub mod mzx;
 pub mod nx;

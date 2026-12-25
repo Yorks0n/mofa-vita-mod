@@ -97,6 +97,30 @@ impl Assets {
             }
             return ImageNeeded::Ready(image);
         }
+        if grade.cpu()
+            && !grade.raw
+            && r.sprite_graded_shader_available()
+            && r.grade_lut_shader_available()
+            && !self.has_exact_graded_variant(&name, grade)
+        {
+            return match self.poll_image_needed_kind(r, &name, Bake::NONE, rebake, motion) {
+                ImageNeeded::Ready(base) => {
+                    let graded = Arc::new(Image {
+                        tex: knife_render::GpuTexture::with_grade_params(&base.tex, grade.gpu_params()),
+                        width: base.width,
+                        height: base.height,
+                        center_x: base.center_x,
+                        center_y: base.center_y,
+                        level: base.level,
+                        no_shake: base.no_shake,
+                    });
+                    self.image_cache.touch(&key);
+                    self.images.insert(key, Some(graded.clone()));
+                    ImageNeeded::Ready(graded)
+                }
+                other => other,
+            };
+        }
         if self.image_needed.as_ref().is_some_and(|request|request.key!=key) {self.reset_image_needed_context();}
         if self.image_needed.is_none() {
             let Some((archive,index))=Self::primary_image_locator(&self.image_archives(),&name)else{

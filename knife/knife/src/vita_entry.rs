@@ -468,6 +468,9 @@ fn run_game(log: &mut DevLog) -> Result<()> {
     if let Ok(rows) = assets.soft_lut_rows() {
         renderer.set_soft_lut(&rows);
     }
+    if let Err(error) = renderer.try_set_grade_lut(&crate::grade::build_gpu_lut_rgba8()) {
+        tracing::warn!("GPU 1D grade LUT upload unavailable: {error}");
+    }
     log.event("GXM renderer ready");
     let motions = motion::MotionTable::load(&nso)?;
     let (font, bubble) = game::Game::load_fonts(&assets, &renderer)?;
@@ -480,6 +483,31 @@ fn run_game(log: &mut DevLog) -> Result<()> {
     let mut ui = ui::Ui::new(&mut game, &renderer);
     ui.boot(&mut game, &renderer, false);
     ui.warm_runtime_font(&game, &renderer);
+    let mut stress_charge_target: Option<(usize, usize)> = None;
+    let mut stress_keep_skip = false;
+    if let Ok(spec) = std::fs::read_to_string(Path::new(PERF_ROOT).join("stress-scene.txt")) {
+        let mut parts = spec.split_whitespace();
+        if let Some(scene) = parts.next().and_then(|s| s.parse::<usize>().ok()) {
+            let mode = parts.next().unwrap_or("auto");
+            ui.vita_enter_scene(&mut game, scene);
+            game.settings.skip_unread = true;
+            match mode {
+                "skip" => {
+                    game.skip_mode = true;
+                    stress_keep_skip = true;
+                }
+                "charge" => {
+                    let target_pc = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1020);
+                    game.skip_mode = true;
+                    stress_charge_target = Some((scene, target_pc));
+                }
+                _ => {
+                    game.auto = true;
+                }
+            }
+            log.event(&format!("STRESS_SCENE scene={scene} mode={mode}"));
+        }
+    }
     let mut input = Input::new(
         &mut game,
         Path::new(PERF_ROOT).join("story-font-size.txt"),
@@ -523,6 +551,17 @@ fn run_game(log: &mut DevLog) -> Result<()> {
             ui.story_input(&mut game, &renderer, step);
         }
         watchdog::phase(watchdog::GAME_UPDATE);
+        if let Some((target_scene, target_pc)) = stress_charge_target {
+            if game.scene_index == target_scene && game.current_pc() >= target_pc {
+                game.skip_mode = false;
+                game.auto = true;
+                stress_charge_target = None;
+            } else {
+                game.skip_mode = true;
+            }
+        } else if stress_keep_skip {
+            game.skip_mode = true;
+        }
         { let _scope = knife_perf::Scope::new(knife_perf::Metric::GameUpdate);
             game.update(&renderer, step);
         }

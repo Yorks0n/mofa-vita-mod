@@ -1,4 +1,14 @@
-# mofa-vita · 魔法使之夜
+# mofa-vita · 魔法使之夜（V2 均衡极速版 Fork）
+
+> **来源与协议说明**：本仓库 Fork 自上游 [ATSPwang618/mofa-vita](https://github.com/ATSPwang618/mofa-vita)（基于 `v1.23`），沿用原引擎 [MPL-2.0](knife/LICENSE) 开源协议，**不包含任何受版权保护的游戏原始文件或打包成品**。所有原作移植成果、美术与音乐版权归原作者及各自权利人所有。
+>
+> **V2 均衡极速版核心改动**（100% 保留原生 540p 分辨率、0 PVRTC2、原始 `voice.mrg`/`bgm.mrg`/`movie/` 及 EN/ZC/JA 三语）：
+> - **体积缩减 `-53.11%`**：3 卷 `4,516.43 MiB` → 2 卷 `2,117.62 MiB`（`KDP1` 4×4 DXT 块差分 + LZ4-9/Field-Planar Zstd-19 + `KRED` 跨库重定向 + `KATL` v2/`KREF` UI 去重 + `KSEMRG1` Opus/PCM16 音效库 + 1-Base GPU 1D LUT 调色去重）。
+> - **PS Vita 运行时提速**：Cortex-A9 NEON 反平面解包、零显存单遍 `fs_sprite_graded`/`fs_grade_lut` 调色着色器、全库 36,116 张纹理 `KCOV` 稀疏透明裁剪、Core 1 持久化优先队列 I/O 与 Fast-Skip 去帧边界空转。
+> - **离线重打包与校验工具**：见 [tools/v2_packer/README.md](tools/v2_packer/README.md)（支持从 1.23 HQ 资源无损重打包并执行 8 门禁比特级验收）。
+> - **Vita3K 实测**：Scene 0/1 稳跑 `59.8 FPS`；Scene 38（`5B_14` 27 层魔术战蓄力高潮）实时播放 `59.7–59.8 FPS`；Scene 38 全章（14,830 条指令）→ Scene 39（`pc=5,097`）150 秒极限快进压测 **0 panic、0 资源失败、0 调色回退、0 音频欠载**。
+
+---
 
 **简体中文** · [English](README.en.md) · [日本語](README.ja.md) · [项目官网](https://atspwang618.github.io/myvita.github.io/mofa-vita/) · [文档](doc/README.md)
 

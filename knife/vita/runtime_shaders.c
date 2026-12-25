@@ -49,8 +49,10 @@ static const char *validation_reason;
 static int full_material_shader(uint32_t shader) { return shader >= 54 && shader <= 56; }
 static int all_operation_shader(uint32_t shader) { return shader >= 64 && shader <= 87; }
 static int normal_multiply_shader(uint32_t shader) { return shader >= 58 && shader <= 63; }
+static int grade_lut_shader(uint32_t shader) { return shader == 108 || shader == 109; }
 static int fetch_shader(uint32_t shader) { return (shader >= 17 && shader <= 21) || shader == 23 || shader == 25 || shader == 29 || shader == 30 || shader == 31 || shader == 57 || normal_multiply_shader(shader) || (shader >= 32 && shader <= 52) || full_material_shader(shader) || all_operation_shader(shader) || material_shader(shader); }
 static const char *runtime_source_sha256(uint32_t shader) {
+    if (grade_lut_shader(shader)) return KNIFE_RUNTIME_GRADE_LUT_SHA256;
     return normal_multiply_shader(shader) ? KNIFE_RUNTIME_NORMAL_MULTIPLY_SHA256 : KNIFE_RUNTIME_SOURCE_SHA256;
 }
 /* Option bits are independent of the native program IDs. Disabled experiments
@@ -79,7 +81,7 @@ static const uint32_t runtime_shader_ids[] = { 11, 22, 26, 28, 23, 25, 29, 54, 5
     32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
     48, 49, 50, 51, 52, 53, 57, 58, 59, 60, 61, 62, 63,
     64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
-    76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107 };
+    76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109 };
 static int runtime_shader_id(uint32_t shader) {
     for (unsigned i = 0; i < sizeof(runtime_shader_ids) / sizeof(runtime_shader_ids[0]); ++i)
         if (runtime_shader_ids[i] == shader) return 1;
@@ -147,6 +149,8 @@ static const char *entry_for(uint32_t shader) {
         case 105: return "fs_material_105";
         case 106: return "fs_material_106";
         case 107: return "fs_material_107";
+        case 108: return "fs_grade_lut";
+        case 109: return "fs_sprite_graded";
         default: return shader >= 32 && shader < 48 ? "fs_ps_chain2_fetch" : NULL;
     }
 }
@@ -266,6 +270,7 @@ static int validate(const void *program, uint32_t bytes, uint32_t shader) {
         }
     }
     if (shader == 53 && blur_weights != 1) REJECT("blur_weight_array_missing");
+    if (grade_lut_shader(shader) && sampler_bits != 3u) REJECT("grade_lut_requires_tex0_tex1");
     if (normal_multiply_shader(shader) && (sampler_bits != (shader % 2 ? 5u : 1u) || multiply_tint != 1))
         REJECT("normal_multiply_sampler_or_tint");
     if (!(sampler_bits & 1) || (shader == 15 && !(sampler_bits & 2))
@@ -411,6 +416,8 @@ static SceGxmProgram *compile_shader(uint32_t shader) {
     source = (SceShaccCgSourceFile){ "<knife-effects>", knife_runtime_effects_source, sizeof(knife_runtime_effects_source) - 1 };
     if (normal_multiply_shader(shader)) source = (SceShaccCgSourceFile){ "<knife-normal-multiply>",
         knife_runtime_normal_multiply_source, sizeof(knife_runtime_normal_multiply_source) - 1 };
+    if (grade_lut_shader(shader)) source = (SceShaccCgSourceFile){ "<knife-grade-lut>",
+        knife_runtime_grade_lut_source, sizeof(knife_runtime_grade_lut_source) - 1 };
     options.mainSourceFile = source.fileName;
     options.targetProfile = SCE_SHACCCG_PROFILE_FP;
     options.entryFunctionName = entry_for(shader);

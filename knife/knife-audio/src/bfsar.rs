@@ -62,6 +62,25 @@ pub struct StreamSound {
     pub volume: f32,
 }
 
+#[derive(Clone, Copy)]
+struct KseWave {
+    codec: u8,
+    channels: u8,
+    flags: u16,
+    sample_rate: u32,
+    loop_start: u32,
+    loop_end: u32,
+    offset: u32,
+    size: u32,
+}
+
+struct KseData {
+    sound_count: usize,
+    wave_items: HashMap<u32, u32>,
+    waves: Vec<KseWave>,
+    streams: HashMap<usize, StreamSound>,
+}
+
 pub struct SoundArchive {
     data: Vec<u8>,
     backing: Option<Mutex<AssetFile>>,
@@ -73,6 +92,7 @@ pub struct SoundArchive {
     sounds: Vec<Option<usize>>,
     warcs: Vec<Option<usize>>,
     files: Vec<Option<usize>>,
+    kse: Option<KseData>,
 }
 
 impl SoundArchive {
@@ -86,6 +106,17 @@ impl SoundArchive {
         let mut header = [0u8; 0x100];
         let header_len = total.min(header.len());
         file.read_exact(&mut header[..header_len])?;
+        if header_len >= 32 && &header[..8] == b"KSEMRG1\0" {
+            let meta_size = u32_(&header, 28)? as usize;
+            anyhow::ensure!(meta_size >= 32 && meta_size <= total && meta_size <= MAX_META,
+                "KSEMRG1 metadata outside bounded archive");
+            let mut metadata = Vec::new();
+            metadata.try_reserve_exact(meta_size).context("allocating KSEMRG1 metadata")?;
+            metadata.resize(meta_size, 0);
+            file.seek(SeekFrom::Start(0))?;
+            file.read_exact(&mut metadata).context("reading KSEMRG1 metadata")?;
+            return Self::parse_ksemrg(metadata, Some(file));
+        }
         let secs = sections(&header, b"FSAR")?;
         let (file_off, file_size) = *secs.get(&0x2002).context("no FILE section")?;
         let end = file_off.checked_add(file_size).context("FILE section overflow")?;
@@ -104,7 +135,89 @@ impl SoundArchive {
     }
 
     pub fn parse(data: Vec<u8>) -> Result<Self> {
+        if data.len() >= 32 && &data[..8] == b"KSEMRG1\0" {
+            return Self::parse_ksemrg(data, None);
+        }
         Self::parse_with_file(data, None)
+    }
+
+    fn parse_ksemrg(data: Vec<u8>, backing: Option<AssetFile>) -> Result<Self> {
+        anyhow::ensure!(data.len() >= 32 && &data[..8] == b"KSEMRG1\0", "invalid KSEMRG1 header");
+        let sound_count = u32_(&data, 8)? as usize;
+        let name_count = u32_(&data, 12)? as usize;
+        let wave_item_count = u32_(&data, 16)? as usize;
+        let wave_count = u32_(&data, 20)? as usize;
+        let stream_count = u32_(&data, 24)? as usize;
+        let meta_size = u32_(&data, 28)? as usize;
+        let archive_len = if let Some(file) = &backing {
+            usize::try_from(file.size()).context("KSEMRG1 exceeds address space")?
+        } else {
+            data.len()
+        };
+        anyhow::ensure!(meta_size >= 32 && meta_size <= data.len() && meta_size <= archive_len,
+            "KSEMRG1 metadata truncated");
+        let mut p = 32usize;
+        let mut names = HashMap::with_capacity(name_count);
+        for _ in 0..name_count {
+            let item_id = u32_(&data, p)?;
+            let nlen = u16_(&data, p + 4)? as usize;
+            p += 6;
+            let raw = data.get(p..p + nlen).context("KSEMRG1 name truncated")?;
+            names.insert(String::from_utf8_lossy(raw).to_ascii_lowercase(), item_id);
+            p += nlen;
+        }
+        let mut wave_items = HashMap::with_capacity(wave_item_count);
+        for _ in 0..wave_item_count {
+            let item_id = u32_(&data, p)?;
+            let wave_idx = u32_(&data, p + 4)?;
+            anyhow::ensure!((wave_idx as usize) < wave_count, "KSEMRG1 wave index out of range");
+            wave_items.insert(item_id, wave_idx);
+            p += 8;
+        }
+        let mut waves = Vec::with_capacity(wave_count);
+        for _ in 0..wave_count {
+            let codec = u8_(&data, p)?;
+            let channels = u8_(&data, p + 1)?;
+            let flags = u16_(&data, p + 2)?;
+            let sample_rate = u32_(&data, p + 4)?;
+            let loop_start = u32_(&data, p + 8)?;
+            let loop_end = u32_(&data, p + 12)?;
+            let offset = u32_(&data, p + 16)?;
+            let size = u32_(&data, p + 20)?;
+            anyhow::ensure!(matches!(codec, 0 | 1) && matches!(channels, 1 | 2), "unsupported KSEMRG1 wave codec/channels");
+            anyhow::ensure!((offset as usize).checked_add(size as usize).is_some_and(|e| e <= archive_len),
+                "KSEMRG1 wave payload out of range");
+            waves.push(KseWave { codec, channels, flags, sample_rate, loop_start, loop_end, offset, size });
+            p += 24;
+        }
+        let mut streams = HashMap::with_capacity(stream_count);
+        for _ in 0..stream_count {
+            let sound_index = u32_(&data, p)? as usize;
+            let loop_start = u32_(&data, p + 4)? as usize;
+            let loop_end = u32_(&data, p + 8)? as usize;
+            let volume = f32::from_bits(u32_(&data, p + 12)?);
+            let plen = u16_(&data, p + 16)? as usize;
+            p += 18;
+            let raw = data.get(p..p + plen).context("KSEMRG1 stream path truncated")?;
+            let path = String::from_utf8_lossy(raw).into_owned();
+            p += plen;
+            let loop_range = (loop_end > loop_start).then_some((loop_start, loop_end));
+            streams.insert(sound_index, StreamSound { path, loop_range, volume });
+        }
+        anyhow::ensure!(p <= meta_size, "KSEMRG1 metadata overrun");
+        Ok(Self {
+            data,
+            backing: backing.map(Mutex::new),
+            archive_len,
+            file_end: archive_len,
+            names,
+            info: 0,
+            file_body: 0,
+            sounds: Vec::new(),
+            warcs: Vec::new(),
+            files: Vec::new(),
+            kse: Some(KseData { sound_count, wave_items, waves, streams }),
+        })
     }
 
     fn parse_with_file(data: Vec<u8>, backing: Option<AssetFile>) -> Result<Self> {
@@ -173,6 +286,7 @@ impl SoundArchive {
             sounds,
             warcs,
             files,
+            kse: None,
         })
     }
 
@@ -261,6 +375,47 @@ impl SoundArchive {
         if item >> 24 != 1 {
             bail!("item {item:#x} is not a sound");
         }
+        if let Some(kse) = &self.kse {
+            const MAX_WAVE: usize = 8 * 1024 * 1024;
+            let &wave_idx = kse.wave_items.get(&item).with_context(|| format!("KSEMRG1 item {item:#x} not found"))?;
+            let w = kse.waves[wave_idx as usize];
+            let payload = self.read_range(w.offset as usize, w.size as usize, MAX_WAVE)?;
+            let mut pcm = if w.codec == 0 {
+                let mut pcm = crate::codec::decode_ogg_wave(&payload)?;
+                if w.sample_rate != 0 {
+                    pcm.sample_rate = w.sample_rate;
+                }
+                pcm
+            } else {
+                let ch = usize::from(w.channels);
+                let frame_bytes = ch * 2;
+                anyhow::ensure!(payload.len() % frame_bytes == 0, "KSEMRG1 PCM16 truncated");
+                let n = payload.len() / frame_bytes;
+                let mut frames = Vec::new();
+                frames.try_reserve_exact(n).context("KSEMRG1 PCM16 allocation")?;
+                if ch == 1 {
+                    for chunk in payload.chunks_exact(2) {
+                        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0 * std::f32::consts::FRAC_1_SQRT_2;
+                        frames.push([s, s]);
+                    }
+                } else {
+                    for chunk in payload.chunks_exact(4) {
+                        let l = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
+                        let r = i16::from_le_bytes([chunk[2], chunk[3]]) as f32 / 32768.0;
+                        frames.push([l, r]);
+                    }
+                }
+                Pcm { sample_rate: w.sample_rate, frames, loop_range: None, mono: ch == 1 }
+            };
+            if w.flags & 1 != 0 {
+                let end = (w.loop_end as usize).min(pcm.frames.len());
+                let start = (w.loop_start as usize).min(end);
+                if end > start {
+                    pcm.loop_range = Some((start, end));
+                }
+            }
+            return Ok(pcm);
+        }
         let si = self.sounds.get((item & 0xFFFFFF) as usize).copied().flatten().context("bad sound index")?;
         let file_id = u32_(&self.data, si)?;
         // detail reference (wave sound info, 0x2202) at +12: its first field is the sound's index in the FWSD
@@ -295,11 +450,14 @@ impl SoundArchive {
     }
 
     pub fn sound_count(&self) -> usize {
-        self.sounds.len()
+        if let Some(kse) = &self.kse { kse.sound_count } else { self.sounds.len() }
     }
 
     /// External path, loop range (in frames) and volume (0..1) of a stream sound by index.
     pub fn stream_sound(&self, index: usize) -> Result<StreamSound> {
+        if let Some(kse) = &self.kse {
+            return kse.streams.get(&index).cloned().with_context(|| format!("KSEMRG1 sound {index} is not a stream sound"));
+        }
         let si = self.sounds.get(index).copied().flatten().context("bad sound index")?;
         let file_id = u32_(&self.data, si)?;
         let volume = u8_(&self.data, si + 8)? as f32 / 127.0;
@@ -489,5 +647,70 @@ mod tests {
         distinct.sort();
         distinct.dedup();
         assert_eq!(distinct.len(), lens.len(), "{lens:?}");
+    }
+
+    #[test]
+    fn ksemrg1_parses_pcm16_wave_and_stream() {
+        let mut buf = Vec::new();
+        // Reserve 32-byte header
+        buf.resize(32, 0);
+        // Section 1: 1 name ("wsd_click" -> 0x01000001)
+        buf.extend_from_slice(&0x0100_0001u32.to_le_bytes());
+        let name = b"wsd_click";
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(name);
+        // Section 2: 1 wave item (0x01000001 -> wave 0)
+        buf.extend_from_slice(&0x0100_0001u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Section 3: 1 wave record placeholder (24 bytes)
+        let wave_rec_off = buf.len();
+        buf.resize(wave_rec_off + 24, 0);
+        // Section 4: 1 stream record (index 5, loop 100..500, vol 0.75, "stream/bgm01.opus")
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&100u32.to_le_bytes());
+        buf.extend_from_slice(&500u32.to_le_bytes());
+        buf.extend_from_slice(&0.75f32.to_bits().to_le_bytes());
+        let spath = b"stream/bgm01.opus";
+        buf.extend_from_slice(&(spath.len() as u16).to_le_bytes());
+        buf.extend_from_slice(spath);
+        while buf.len() % 4 != 0 { buf.push(0); }
+        let meta_size = buf.len() as u32;
+        let data_off = meta_size;
+        // 4 stereo PCM16 frames
+        let samples: [i16; 8] = [16384, -16384, 8192, -8192, 0, 0, 32767, -32768];
+        for s in samples { buf.extend_from_slice(&s.to_le_bytes()); }
+        let data_size = (samples.len() * 2) as u32;
+        // Fill wave record
+        buf[wave_rec_off] = 1; // PCM16
+        buf[wave_rec_off + 1] = 2; // stereo
+        buf[wave_rec_off + 2..wave_rec_off + 4].copy_from_slice(&1u16.to_le_bytes()); // looping
+        buf[wave_rec_off + 4..wave_rec_off + 8].copy_from_slice(&48_000u32.to_le_bytes());
+        buf[wave_rec_off + 8..wave_rec_off + 12].copy_from_slice(&1u32.to_le_bytes());
+        buf[wave_rec_off + 12..wave_rec_off + 16].copy_from_slice(&4u32.to_le_bytes());
+        buf[wave_rec_off + 16..wave_rec_off + 20].copy_from_slice(&data_off.to_le_bytes());
+        buf[wave_rec_off + 20..wave_rec_off + 24].copy_from_slice(&data_size.to_le_bytes());
+        // Fill header
+        buf[0..8].copy_from_slice(b"KSEMRG1\0");
+        buf[8..12].copy_from_slice(&10u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&1u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&meta_size.to_le_bytes());
+
+        let sar = super::SoundArchive::parse(buf).unwrap();
+        assert_eq!(sar.sound_count(), 10);
+        assert!(sar.contains("WSD_CLICK"));
+        let pcm = sar.load_wave_sound("WSD_CLICK").unwrap();
+        assert_eq!(pcm.sample_rate, 48_000);
+        assert_eq!(pcm.frames.len(), 4);
+        assert!(!pcm.mono);
+        assert_eq!(pcm.loop_range, Some((1, 4)));
+        assert!((pcm.frames[0][0] - 0.5).abs() < 1e-4);
+        assert!((pcm.frames[0][1] + 0.5).abs() < 1e-4);
+        let st = sar.stream_sound(5).unwrap();
+        assert_eq!(st.path, "stream/bgm01.opus");
+        assert_eq!(st.loop_range, Some((100, 500)));
+        assert_eq!(st.volume, 0.75);
     }
 }

@@ -79,7 +79,10 @@ impl Storage {
         let allocate = Scope::new(Metric::ArchiveBufferZero);
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).context("allocating bounded archive entry")?;
-        bytes.resize(len, 0);
+        // Avoid full-buffer zero-fill before read_exact overwrites every byte;
+        // read_exact guarantees full initialization or returns Err before Vec is exposed.
+        #[allow(clippy::uninit_vec)]
+        unsafe { bytes.set_len(len); }
         allocate.finish(len as u64, 0);
         Ok(bytes)
     }
@@ -130,6 +133,40 @@ pub struct ArchiveEntry {
     pub offset: u64,
     pub stored_sectors: u16,
     pub unpacked_sectors: u16,
+    /// Exact stored byte length for `KHD2` compact byte-aligned headers (0 = legacy sector mode).
+    pub stored_bytes_exact: u32,
+    /// Exact final decoded byte length for `KHD2` headers (matches post-KDP1 output; 0 = legacy).
+    pub unpacked_bytes_exact: u32,
+}
+
+/// Bounded LRU cache of unpacked `KDP1` base textures per archive.
+struct KdpBaseCache {
+    entries: std::collections::VecDeque<(usize, Vec<u8>)>,
+    bytes: usize,
+}
+impl KdpBaseCache {
+    const CAP_BYTES: usize = 8 * 1024 * 1024;
+    fn new() -> Self { Self { entries: std::collections::VecDeque::new(), bytes: 0 } }
+    fn get(&mut self, index: usize) -> Option<Vec<u8>> {
+        let pos = self.entries.iter().position(|(i, _)| *i == index)?;
+        let item = self.entries.remove(pos)?;
+        let out = item.1.clone();
+        self.entries.push_back(item);
+        Some(out)
+    }
+    fn insert(&mut self, index: usize, data: Vec<u8>) {
+        if data.len() > Self::CAP_BYTES / 2 { return; }
+        if let Some(pos) = self.entries.iter().position(|(i, _)| *i == index) {
+            if let Some((_, old)) = self.entries.remove(pos) { self.bytes -= old.len(); }
+        }
+        let sz = data.len();
+        self.entries.push_back((index, data));
+        self.bytes += sz;
+        while self.bytes > Self::CAP_BYTES {
+            let Some((_, old)) = self.entries.pop_front() else { break };
+            self.bytes -= old.len();
+        }
+    }
 }
 
 /// Header-only admission plan. Compressed input scratch and retained decoded
@@ -149,6 +186,7 @@ pub struct Archive {
     entries: Vec<ArchiveEntry>,
     by_name: HashMap<String, usize>,
     by_stem: HashMap<String, usize>,
+    kdp_cache: Mutex<KdpBaseCache>,
 }
 
 impl Archive {
@@ -217,13 +255,8 @@ impl Archive {
         };
 
         let mut entries = Vec::new();
-        for (i, e) in hed.as_chunks::<8>().0.iter().enumerate() {
-            let offset = u32::from_le_bytes(e[0..4].try_into().unwrap());
-            if offset == 0xFFFF_FFFF {
-                break;
-            }
-            let name = nam
-                .as_ref()
+        let entry_name = |i: usize| -> String {
+            nam.as_ref()
                 .and_then(|n| n.get(i * 32..i * 32 + 32))
                 .map(|r| {
                     let end = r
@@ -232,13 +265,41 @@ impl Archive {
                         .unwrap_or(r.len());
                     String::from_utf8_lossy(&r[..end]).into_owned()
                 })
-                .unwrap_or_default();
-            entries.push(ArchiveEntry {
-                name,
-                offset: offset as u64 * SECTOR,
-                stored_sectors: u16::from_le_bytes([e[4], e[5]]),
-                unpacked_sectors: u16::from_le_bytes([e[6], e[7]]),
-            });
+                .unwrap_or_default()
+        };
+        if hed.len() >= 8 && &hed[..4] == b"KHD2" {
+            let count = u32::from_le_bytes(hed[4..8].try_into().unwrap()) as usize;
+            ensure!(hed.len() >= 8 + count * 12, "truncated KHD2 header");
+            entries.reserve(count);
+            for i in 0..count {
+                let o = 8 + i * 12;
+                let off16 = u32::from_le_bytes(hed[o..o + 4].try_into().unwrap());
+                let stored_b = u32::from_le_bytes(hed[o + 4..o + 8].try_into().unwrap());
+                let unp_b = u32::from_le_bytes(hed[o + 8..o + 12].try_into().unwrap());
+                entries.push(ArchiveEntry {
+                    name: entry_name(i),
+                    offset: u64::from(off16) * 16,
+                    stored_sectors: (stored_b.div_ceil(SECTOR as u32)).min(u32::from(u16::MAX)) as u16,
+                    unpacked_sectors: (unp_b.div_ceil(SECTOR as u32)).min(u32::from(u16::MAX)) as u16,
+                    stored_bytes_exact: stored_b,
+                    unpacked_bytes_exact: unp_b,
+                });
+            }
+        } else {
+            for (i, e) in hed.as_chunks::<8>().0.iter().enumerate() {
+                let offset = u32::from_le_bytes(e[0..4].try_into().unwrap());
+                if offset == 0xFFFF_FFFF {
+                    break;
+                }
+                entries.push(ArchiveEntry {
+                    name: entry_name(i),
+                    offset: offset as u64 * SECTOR,
+                    stored_sectors: u16::from_le_bytes([e[4], e[5]]),
+                    unpacked_sectors: u16::from_le_bytes([e[6], e[7]]),
+                    stored_bytes_exact: 0,
+                    unpacked_bytes_exact: 0,
+                });
+            }
         }
         let mut by_name = HashMap::new();
         let mut by_stem = HashMap::new();
@@ -263,6 +324,7 @@ impl Archive {
             entries,
             by_name,
             by_stem,
+            kdp_cache: Mutex::new(KdpBaseCache::new()),
         })
     }
 
@@ -314,9 +376,23 @@ impl Archive {
         let plan = if let Some(plan) = archive_cache::header(key) { plan } else {
             let head = self.mrg.read_range(e.offset, available.min(super::nx::HEADER_LEN as u64) as usize)?;
             let header = super::nx::header(&head)?;
-            let stored = header.map_or_else(|| u64::from(e.stored_sectors).checked_mul(SECTOR), |h| Some(h.stored_len))
+            let stored = header
+                .map_or_else(
+                    || {
+                        if e.stored_bytes_exact > 0 {
+                            Some(u64::from(e.stored_bytes_exact))
+                        } else {
+                            u64::from(e.stored_sectors).checked_mul(SECTOR)
+                        }
+                    },
+                    |h| Some(h.stored_len),
+                )
                 .context("archive stored length overflow")?;
-            let decoded = header.map_or(stored, |h| h.unpacked_len);
+            let decoded = if e.unpacked_bytes_exact > 0 {
+                u64::from(e.unpacked_bytes_exact)
+            } else {
+                header.map_or(stored, |h| h.unpacked_len)
+            };
             archive_cache::Plan { sizes: ArchiveReadPlan {
                 stored_bytes: usize::try_from(stored).context("archive entry exceeds address space")?,
                 decoded_bytes: usize::try_from(decoded).context("decoded entry exceeds address space")?,
@@ -356,7 +432,11 @@ impl Archive {
             (None, None) => true,
             (Some(kind), Some(h)) => h.kind == kind
                 && h.stored_len == plan.sizes.stored_bytes as u64
-                && h.unpacked_len == plan.sizes.decoded_bytes as u64,
+                && if e.unpacked_bytes_exact > 0 {
+                    h.unpacked_len <= plan.sizes.decoded_bytes as u64
+                } else {
+                    h.unpacked_len == plan.sizes.decoded_bytes as u64
+                },
             _ => false,
         };
         if !agrees { archive_cache::invalidate(key); }
@@ -365,7 +445,31 @@ impl Archive {
         Ok(raw)
     }
 
-    /// Entry contents with NX compression removed.
+    fn resolve_kdp1(&self, data: Vec<u8>, depth: u8) -> Result<Vec<u8>> {
+        if !super::kdp::is_kdp1(&data) {
+            return Ok(data);
+        }
+        ensure!(depth < 4, "nested KDP1 patch depth exceeded");
+        let base_idx = super::kdp::base_index(&data)?;
+        let base = if let Some(cached) = self.kdp_cache.lock().ok().and_then(|mut c| c.get(base_idx)) {
+            cached
+        } else {
+            let raw = self.raw(base_idx)?.context("missing KDP1 base entry")?;
+            let decoded = if super::nx::kind(&raw).is_some() {
+                super::nx::decompress_bounded(&raw, self.limits.max_unpacked_bytes)?
+            } else {
+                raw.into_owned()
+            };
+            let decoded = self.resolve_kdp1(decoded, depth + 1)?;
+            if let Ok(mut c) = self.kdp_cache.lock() {
+                c.insert(base_idx, decoded.clone());
+            }
+            decoded
+        };
+        super::kdp::apply(&base, &data)
+    }
+
+    /// Entry contents with NX compression and optional `KDP1` sparse delta removed.
     pub fn read(&self, index: usize) -> Result<Vec<u8>> {
         let raw = self.raw(index)?.context("missing archive entry")?;
         if super::nx::kind(&raw).is_some() {
@@ -379,10 +483,10 @@ impl Archive {
                 let name = &self.entries[index].name;
                 audit.finish_hot(&format!("{}:{index}:{name}", self.name), out.as_ref().map_or(0, |v| v.len() as u64), raw.len() as u64);
             }
-            out
+            self.resolve_kdp1(out?, 0)
         } else {
             archive_cache::store_tiny(self.cache_key(&self.entries[index]), &raw);
-            Ok(raw.into_owned())
+            self.resolve_kdp1(raw.into_owned(), 0)
         }
     }
 
@@ -409,10 +513,10 @@ impl Archive {
             if knife_perf::enabled() {
                 audit.finish_hot(&format!("{}:{index}:{}", self.name, e.name), out.as_ref().map_or(0, |v| v.len() as u64), raw.len() as u64);
             }
-            out
+            self.resolve_kdp1(out?, 0)
         } else {
             archive_cache::store_tiny(self.cache_key(&self.entries[index]), &raw);
-            Ok(raw.into_owned())
+            self.resolve_kdp1(raw.into_owned(), 0)
         }
     }
 
@@ -426,6 +530,16 @@ impl Archive {
         let plan = self.entry_plan(e, None)?;
         let end = offset.checked_add(len).context("archive subrange overflow")?;
         if let Some(kind) = plan.kind {
+            if matches!(kind, super::nx::NxKind::Lz4 | super::nx::NxKind::Zstd) {
+                let raw = self.raw(index)?.context("missing archive entry")?;
+                let started = std::time::Instant::now();
+                let full = super::nx::decompress_bounded(&raw, self.limits.max_unpacked_bytes)?;
+                crate::io_metrics::record_inflate(started.elapsed().as_micros() as u64);
+                let full = self.resolve_kdp1(full, 0)?;
+                ensure!(end <= full.len(), "NX subrange exceeds decoded entry");
+                archive_cache::store_tiny(self.cache_key(e), &raw);
+                return Ok(full[offset..end].to_vec());
+            }
             ensure!(end <= plan.sizes.decoded_bytes, "NX subrange exceeds decoded entry");
             let raw = self.raw(index)?.context("missing archive entry")?;
             let stored = plan.sizes.stored_bytes;
@@ -445,6 +559,7 @@ impl Archive {
                     let bytes = collect_nx_range(&mut decoder, expected, offset, len)?;
                     (bytes, decoder.get_ref().position())
                 }
+                super::nx::NxKind::Lz4 | super::nx::NxKind::Zstd => unreachable!(),
             }) })();
             crate::io_metrics::record_inflate(started.elapsed().as_micros() as u64);
             let (bytes, consumed) = match decoded {
@@ -465,10 +580,13 @@ impl Archive {
         }
     }
 
-    /// Required seekable UI path: refuse an NX entry instead of silently doing
-    /// a full compressed read/inflate for every thumbnail. Only the member is
-    /// allocated, and header/extent checks still precede the card read.
+    /// Required seekable UI path: reads only the single requested member slice.
+    /// Supports uncompressed `KIMG`, per-member `NXZ4`/`NXZS`, and 1-hop `KREF` dedup redirects.
     pub fn read_direct_range(&self, index: usize, offset: usize, len: usize) -> Result<Vec<u8>> {
+        self.read_direct_range_inner(index, offset, len, false)
+    }
+
+    fn read_direct_range_inner(&self, index: usize, offset: usize, len: usize, redirected: bool) -> Result<Vec<u8>> {
         let entry = self.entries.get(index).context("missing archive entry")?;
         ensure!(!entry.name.eq_ignore_ascii_case("NOFILE.EXISTS"), "missing archive entry");
         let plan = self.entry_plan(entry, None)?;
@@ -476,7 +594,18 @@ impl Archive {
         let end = offset.checked_add(len).context("direct range overflow")?;
         ensure!(end <= plan.sizes.stored_bytes, "direct range outside archive entry");
         let start = entry.offset.checked_add(offset as u64).context("direct archive offset overflow")?;
-        Ok(self.mrg.read_range(start, len)?.into_owned())
+        let raw = self.mrg.read_range(start, len)?.into_owned();
+        if !redirected && raw.len() == 16 && &raw[0..4] == b"KREF" {
+            let ref_index = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+            let ref_offset = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+            let ref_len = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+            return self.read_direct_range_inner(ref_index, ref_offset, ref_len, true);
+        }
+        if super::nx::kind(&raw).is_some() {
+            super::nx::decompress_bounded(&raw, self.limits.max_unpacked_bytes)
+        } else {
+            Ok(raw)
+        }
     }
 
     pub fn read_by_name(&self, name: &str) -> Result<Vec<u8>> {

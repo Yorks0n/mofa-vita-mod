@@ -37,30 +37,40 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 
 impl Mount {
     fn load(root: &Path) -> io::Result<Option<Self>> {
-        let mut present = 0;
-        for part in PARTS {
-            if root.join(part).try_exists()? {
-                present += 1;
-            }
+        let mut present = [false; 3];
+        for (i, part) in PARTS.iter().enumerate() {
+            present[i] = root.join(part).try_exists()?;
         }
-        if present == 0 {
+        if !present.iter().any(|&p| p) {
             return Ok(None);
         }
-        if present != PARTS.len() {
+        if !present[0] {
             return Err(invalid());
         }
         let mut index = Vec::new();
         let mut manifest = [0; 32];
-        let mut lengths = [0; 3];
+        let mut part_count = 0usize;
+        let mut lengths = Vec::new();
         for (part, name) in PARTS.iter().enumerate() {
+            if part > 0 && part >= part_count {
+                if present[part] {
+                    return Err(invalid());
+                }
+                continue;
+            }
+            if !present[part] {
+                return Err(invalid());
+            }
             let mut file = File::open(root.join(name))?;
             let mut h = [0; HEADER];
             file.read_exact(&mut h)?;
+            let declared_parts = word(&h, 12) as usize;
             let count = word(&h, 16) as usize;
             let len = file.metadata()?.len();
             if &h[..8] != b"MOFAPAK1"
                 || word(&h, 8) != part as u32
-                || word(&h, 12) != 3
+                || !(1..=PARTS.len()).contains(&declared_parts)
+                || (part > 0 && declared_parts != part_count)
                 || !(3..=512).contains(&count)
                 || word(&h, 20) != RECORD as u32
                 || len > i32::MAX as u64
@@ -68,7 +78,10 @@ impl Mount {
             {
                 return Err(invalid());
             }
-            lengths[part] = len;
+            if part == 0 {
+                part_count = declared_parts;
+            }
+            lengths.push(len);
             let mut table = vec![0; count * RECORD];
             file.read_exact(&mut table)?;
             if crc32fast::hash(&table) != word(&h, 24) {
@@ -82,7 +95,7 @@ impl Mount {
             }
         }
         let mut files = BTreeMap::new();
-        let mut ends = [(HEADER + index.len()) as u64; 3];
+        let mut ends = vec![(HEADER + index.len()) as u64; part_count];
         for row in index.chunks_exact(RECORD) {
             let n = row[..96].iter().position(|&b| b == 0).ok_or_else(invalid)?;
             let name = std::str::from_utf8(&row[..n]).map_err(|_| invalid())?;
@@ -100,7 +113,7 @@ impl Mount {
             let part = word(row, 96) as usize;
             let offset = word(row, 100);
             let size = word(row, 104);
-            if part >= 3 || size == 0 || u64::from(offset) != ends[part].next_multiple_of(ALIGN) {
+            if part >= part_count || size == 0 || u64::from(offset) != ends[part].next_multiple_of(ALIGN) {
                 return Err(invalid());
             }
             ends[part] = u64::from(offset) + u64::from(size);

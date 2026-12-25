@@ -98,11 +98,21 @@ pub fn is_atlas(data: &[u8]) -> bool {
 }
 
 pub fn parse_atlas(data: &[u8]) -> Result<Vec<(&str, &[u8])>> {
+    parse_atlas_inner(data, false)
+}
+
+/// Parse a `KATL` atlas whose members may be raw `KIMG`, `NXZ4`/`NXZS` compressed, or `KREF` dedup pointers.
+pub fn parse_atlas_raw(data: &[u8]) -> Result<Vec<(&str, &[u8])>> {
+    parse_atlas_inner(data, true)
+}
+
+fn parse_atlas_inner(data: &[u8], allow_encoded: bool) -> Result<Vec<(&str, &[u8])>> {
     ensure!(data.len() >= 12 && is_atlas(data), "not a KATL atlas");
     let word = |o: usize| -> Result<usize> {
         Ok(u32::from_le_bytes(data.get(o..o + 4).context("truncated KATL word")?.try_into()?) as usize)
     };
-    ensure!(word(4)? == 1, "unsupported KATL version");
+    let version = word(4)?;
+    ensure!(version == 1 || (allow_encoded && version == 2), "unsupported KATL version");
     let count = word(8)?;
     ensure!(count <= 4096, "KATL texture count exceeds budget");
     let mut out = Vec::with_capacity(count);
@@ -116,7 +126,11 @@ pub fn parse_atlas(data: &[u8]) -> Result<Vec<(&str, &[u8])>> {
         p = end;
         let end = p.checked_add(image_len).context("KATL image length overflow")?;
         let image = data.get(p..end).context("truncated KATL image")?;
-        parse(image)?;
+        if allow_encoded && (super::nx::kind(image).is_some() || (image.len() == 16 && &image[0..4] == b"KREF")) {
+            // Encoded or deduplicated member; decoded on demand by Archive::read_direct_range.
+        } else {
+            parse(image)?;
+        }
         out.push((name, image));
         p = end;
     }

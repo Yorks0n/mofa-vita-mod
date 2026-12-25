@@ -187,6 +187,9 @@ struct Device {
     retired: RefCell<Vec<TextureId>>,
     retirement_error: RefCell<Option<String>>,
     deferred: RefCell<Vec<Weak<NativeTexture>>>,
+    /// Optional cache of GPU-baked graded textures for complex passes.
+    /// Lives on `Device` so any CDRAM pressure path can drop it immediately.
+    graded_bake_cache: RefCell<Vec<(usize, [u32; 4], Weak<NativeTexture>, TexRef, usize)>>,
     deferred_budget: Cell<usize>,
     // Committed GPU allocations only. Keep admission O(1) until either this
     // policy budget or the native CDRAM allowance actually needs reclamation.
@@ -199,7 +202,17 @@ struct Device {
     preparation_sorts: Cell<usize>,
 }
 
+const GRADED_BAKE_CACHE_MAX_ENTRIES: usize = 12;
+const GRADED_BAKE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 impl Device {
+    fn clear_graded_bake_cache(&self) -> bool {
+        let mut cache = self.graded_bake_cache.borrow_mut();
+        let had = !cache.is_empty();
+        cache.clear();
+        had
+    }
+
     fn drain(&self) -> Result<()> {
         if let Some(error) = self.retirement_error.borrow().as_ref() {
             bail!("previous GXM texture retirement failed: {error}");
@@ -389,7 +402,10 @@ impl DeferredBytes {
             Self::Retained(bytes) => f(bytes),
             Self::Shared { encoded_len, load } => {
                 let bytes = load().context("loading shared atlas view")?;
-                ensure!(bytes.len() == *encoded_len, "shared atlas range changed");
+                ensure!(
+                    bytes.len() >= *encoded_len && bytes.len() <= DEFERRED_SOURCE_BYTES.max(32 * 1024 * 1024),
+                    "shared atlas range changed"
+                );
                 f(&bytes)
             },
             Self::Ready { ready, encoded_len, load } => {
@@ -515,6 +531,8 @@ pub struct GpuTexture {
     pub height: u32,
     sparse_coverage: Option<SparseCoveragePlan>,
     story_tiles: Vec<StoryGxtTile>,
+    /// Optional GPU 1D LUT grade/tone parameters: `(row_v, is_grey, bright_bias, contrast_k)`.
+    grade_params: Option<[f32; 4]>,
 }
 
 /// Normalized source-space rectangles. `crop` contains the DXT guard blocks.
@@ -526,6 +544,14 @@ pub struct StoryGxtTile {
 
 pub type TexRef = Arc<GpuTexture>;
 
+/// Universal offline KCOV sparse alpha & opaque-mask coverage plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KcovPlan {
+    pub physical: [u32; 2],
+    pub rects: &'static [[u16; 4]],
+    pub opaque: Option<[u32; 4]>,
+}
+
 /// A coverage plan belongs to exact immutable asset bytes, admitted by Assets.
 /// It changes only source geometry, never the texture allocation or UV domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,6 +559,7 @@ pub enum SparseCoveragePlan {
     Img0436,
     Live(LiveAlphaCoverage),
     OpaqueMask(OpaqueGroupMask),
+    Kcov(KcovPlan),
 }
 
 /// Index of an exact, hash-checked KIMG source in the live coverage table.
@@ -561,6 +588,30 @@ impl GpuTexture {
             source.stage_alpha_region.set(Some(id));
         }
         tex
+    }
+    /// Attach GPU 1D LUT color-grading/tone parameters `(row_v, is_grey, bright_bias, contrast_k)`.
+    /// Clones a lightweight wrapper handle sharing the exact same underlying `Rc<NativeTexture>`.
+    pub fn with_grade_params(tex: &TexRef, params: [f32; 4]) -> TexRef {
+        let story_tiles = tex
+            .story_tiles
+            .iter()
+            .map(|tile| StoryGxtTile {
+                tex: Self::with_grade_params(&tile.tex, params),
+                interior: tile.interior,
+                crop: tile.crop,
+            })
+            .collect();
+        Arc::new(GpuTexture {
+            native: tex.native.clone(),
+            width: tex.width,
+            height: tex.height,
+            sparse_coverage: tex.sparse_coverage,
+            story_tiles,
+            grade_params: Some(params),
+        })
+    }
+    pub fn grade_params(&self) -> Option<[f32; 4]> {
+        self.grade_params
     }
     /// Identity plus pixel mutations; residency reloads of immutable bytes do not change it.
     pub fn render_identity(&self) -> (usize, u64) {
@@ -1029,6 +1080,7 @@ pub struct Renderer {
     command_reuse: RefCell<Vec<Command>>,
     vertex_reuse: Rc<RefCell<VertexBuffers>>,
     soft_lut: Rc<NativeTexture>,
+    grade_lut: RefCell<Option<Rc<NativeTexture>>>,
     pub bc_supported: bool,
     pub white: TexRef,
     pub hidden: bool,
@@ -1138,7 +1190,7 @@ impl Renderer {
                 deferred: None, last_used: Cell::new(0), content_version: Cell::new(0),
                 coverage: Cell::new(coverage::Stamp::unknown(0)), rebuild_us: Cell::new(0),
             }),
-            width, height, sparse_coverage: None, story_tiles: Vec::new(),
+            width, height, sparse_coverage: None, story_tiles: Vec::new(), grade_params: None,
         }))
     }
 
@@ -1163,6 +1215,7 @@ impl Renderer {
             retired: RefCell::new(Vec::new()),
             retirement_error: RefCell::new(None),
             deferred: RefCell::new(Vec::new()),
+            graded_bake_cache: RefCell::new(Vec::new()),
             deferred_budget: Cell::new(DEFERRED_TEXTURE_BYTES),
             resident_deferred_bytes: Cell::new(0),
             encoded_bytes: Cell::new(0),
@@ -1202,6 +1255,7 @@ impl Renderer {
             command_reuse: RefCell::new(Vec::new()),
             vertex_reuse: Rc::new(RefCell::new(VertexBuffers::default())),
             soft_lut,
+            grade_lut: RefCell::new(None),
             bc_supported: false,
             white,
             hidden: false,
@@ -1232,6 +1286,261 @@ impl Renderer {
                 SOFT_LUT_W,
             )
         })
+    }
+
+    /// Upload the `256 x 128` RGBA8 GPU 1D color-grade LUT (`128 KiB`).
+    pub fn try_set_grade_lut(&self, rgba_256x128: &[u8]) -> Result<()> {
+        ensure!(rgba_256x128.len() == 256 * 128 * 4, "grade LUT must be 256x128 RGBA8");
+        let existing = self.grade_lut.borrow().clone();
+        let lut = if let Some(lut) = existing {
+            let id = lut.resident_id()?;
+            self.device.call(|g| {
+                g.update_texture(&id, [0, 0], [256, 128], rgba_256x128, 256 * 4)
+            })?;
+            lut
+        } else {
+            let created = make_texture(
+                &self.device,
+                [256, 128],
+                [256, 128],
+                Some(rgba_256x128),
+                TextureFormat::Rgba8,
+                false,
+                true,
+                false,
+            )
+            .context("creating 256x128 GPU 1D grade LUT")?
+            .native
+            .clone();
+            *self.grade_lut.borrow_mut() = Some(created.clone());
+            created
+        };
+        let _ = lut;
+        Ok(())
+    }
+
+    pub fn grade_lut_shader_available(&self) -> bool {
+        self.grade_lut.borrow().is_some()
+            && self.device
+                .call(|g| g.shader_available(EffectShader::GradeLut as u32))
+                .unwrap_or(false)
+    }
+
+    pub fn sprite_graded_shader_available(&self) -> bool {
+        self.grade_lut.borrow().is_some()
+            && self.device
+                .call(|g| g.shader_available(EffectShader::SpriteGraded as u32))
+                .unwrap_or(false)
+    }
+
+    /// Clear cached GPU-baked graded render targets (e.g., on scene switch or CDRAM pressure).
+    pub fn clear_graded_bake_cache(&self) {
+        self.device.clear_graded_bake_cache();
+    }
+
+    /// Resolve a graded texture for complex passes (PS blend, rule, haze, soft, transition, blur)
+    /// by recording a one-time `fs_grade_lut` (ID 108) bake pass into `encoder` and caching the target.
+    fn resolve_graded_in_encoder(
+        &self,
+        encoder: &mut CommandEncoder,
+        source: &TexRef,
+        gp: [f32; 4],
+    ) -> Result<TexRef> {
+        let ptr = Rc::as_ptr(&source.native) as usize;
+        let bits = gp.map(f32::to_bits);
+        self.check_texture(source)?;
+        let [pw, ph] = source.physical_size();
+        // Clamp offscreen RGBA8 bake targets to Vita's 960x540 display budget (<= 2.07 MiB)
+        // so oversized pan/zoom compressed sheets never demand 4-16 MiB contiguous CDRAM.
+        let [bw, bh] = if pw <= 960 && ph <= 540 {
+            [pw, ph]
+        } else {
+            let s = (960.0 / pw as f32).min(540.0 / ph as f32);
+            [
+                ((pw as f32 * s).round() as u32).clamp(1, 960),
+                ((ph as f32 * s).round() as u32).clamp(1, 540),
+            ]
+        };
+        let target_bytes = native_allocation_bytes([bw, bh], 4)?;
+        let evicted_any = {
+            let mut cache = self.device.graded_bake_cache.borrow_mut();
+            let before = cache.len();
+            cache.retain(|(_, _, weak, _, _)| weak.strong_count() > 0);
+            if let Some(pos) = cache.iter().position(|(p, b, _, _, _)| *p == ptr && *b == bits) {
+                // True LRU: move hit to back so active battle layers never thrash.
+                let hit = cache.remove(pos);
+                let tex = hit.3.clone();
+                cache.push(hit);
+                return Ok(tex);
+            }
+            // Drop any stale grade for the same source (e.g., rapid lightning flash stepping)
+            // before allocating a replacement target so CDRAM never accumulates past frames.
+            cache.retain(|(p, _, _, _, _)| *p != ptr);
+            let mut cached_bytes: usize = cache.iter().map(|e| e.4).sum();
+            while !cache.is_empty()
+                && (cache.len() >= GRADED_BAKE_CACHE_MAX_ENTRIES
+                    || cached_bytes.saturating_add(target_bytes) > GRADED_BAKE_CACHE_MAX_BYTES)
+            {
+                let removed = cache.remove(0);
+                cached_bytes = cached_bytes.saturating_sub(removed.4);
+            }
+            cache.len() < before
+        };
+        if evicted_any {
+            let _ = self.device.call(|g| g.reclaim_retired(false));
+        }
+        let lut = self.grade_lut.borrow().clone()
+            .ok_or_else(|| anyhow!("GPU grade LUT not uploaded"))?;
+        ensure!(self.grade_lut_shader_available(), "GPU grade LUT shader unavailable");
+        let target = match self.create_target_sized([source.width, source.height], [bw, bh], "gpu_grade_bake") {
+            Ok(target) => target,
+            Err(error) if error.downcast_ref::<TextureMemoryPressure>().is_some() => {
+                // Full CDRAM pressure recovery: drop all cached bake targets and evict all
+                // unpinned idle deferred atlases before one final bounded retry.
+                self.device.clear_graded_bake_cache();
+                let mut pinned = HashSet::new();
+                pinned.insert(Rc::as_ptr(&source.native));
+                for cmd in &encoder.commands {
+                    match cmd {
+                        Command::Begin { target, .. } => { pinned.insert(Rc::as_ptr(target)); }
+                        Command::Draw { textures, .. } => {
+                            for tex in textures.iter().flatten() { pinned.insert(Rc::as_ptr(tex)); }
+                        }
+                        Command::Copy { src, dst, .. } => {
+                            pinned.insert(Rc::as_ptr(src));
+                            pinned.insert(Rc::as_ptr(dst));
+                        }
+                        Command::End | Command::GroupCut(_) => {}
+                    }
+                }
+                for victim in evictable_deferred(&self.device, &pinned) {
+                    let _ = evict_deferred(&self.device, &victim);
+                }
+                let _ = self.device.call(|g| {
+                    g.reclaim_retired(true)?;
+                    g.trim_texture_pages()
+                });
+                match self.create_target_sized([source.width, source.height], [bw, bh], "gpu_grade_bake") {
+                    Ok(target) => target,
+                    Err(retry_err) => {
+                        tracing::warn!(
+                            width = bw,
+                            height = bh,
+                            error = %format!("{retry_err:#}"),
+                            "gpu_grade_bake CDRAM pressure fallback; sampling ungraded source"
+                        );
+                        return Ok(Arc::new(GpuTexture {
+                            native: source.native.clone(),
+                            width: source.width,
+                            height: source.height,
+                            sparse_coverage: source.sparse_coverage,
+                            story_tiles: Vec::new(),
+                            grade_params: None,
+                        }));
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let quad = Quad::rect(
+            source.clone(),
+            [0.0, 0.0, source.width as f32, source.height as f32],
+            [1.0; 4],
+        );
+        let reuse = self.vertex_reuse.borrow_mut().pop().unwrap_or_default();
+        let vertices = quad_vertices_reusing(
+            &quad,
+            [source.width as f32, source.height as f32],
+            [bw as f32 / source.width as f32, bh as f32 / source.height as f32],
+            None,
+            reuse,
+        )?;
+        let params = [gp[0], gp[1], gp[2], gp[3], 0.0, 0.0, 0.0, 0.0];
+        encoder.close_pass();
+        encoder.append(vec![
+            Command::Begin { target: target.tex.native.clone(), clear: None, producer_clip: None },
+            Command::Draw {
+                work: executed_work::DrawWork::pending(),
+                vertices,
+                shader: EffectShader::GradeLut,
+                blend: EffectBlend::Opaque,
+                textures: [
+                    Some(source.native.clone()),
+                    Some(lut),
+                    None,
+                    Some(self.soft_lut.clone()),
+                ],
+                params,
+            },
+            Command::End,
+        ])?;
+        target.tex.native.changed();
+        let baked = target.tex;
+        if target_bytes <= GRADED_BAKE_CACHE_MAX_BYTES {
+            let mut cache = self.device.graded_bake_cache.borrow_mut();
+            let mut cached_bytes: usize = cache.iter().map(|e| e.4).sum();
+            while !cache.is_empty()
+                && (cache.len() >= GRADED_BAKE_CACHE_MAX_ENTRIES
+                    || cached_bytes.saturating_add(target_bytes) > GRADED_BAKE_CACHE_MAX_BYTES)
+            {
+                let removed = cache.remove(0);
+                cached_bytes = cached_bytes.saturating_sub(removed.4);
+            }
+            cache.push((ptr, bits, Rc::downgrade(&source.native), baked.clone(), target_bytes));
+        }
+        Ok(baked)
+    }
+
+    /// One-shot GPU 1D LUT bake pass (`fs_grade_lut`, ID 108) for complex graded textures.
+    pub fn try_grade_texture_gpu(&self, source: &TexRef, gp: [f32; 4]) -> Result<TexRef> {
+        let lut = self.grade_lut.borrow().clone()
+            .ok_or_else(|| anyhow!("GPU grade LUT not uploaded"))?;
+        ensure!(self.grade_lut_shader_available(), "GPU grade LUT shader unavailable");
+        self.check_texture(source)?;
+        let [pw, ph] = source.physical_size();
+        let target = self.create_target_sized([source.width, source.height], [pw, ph], "gpu_grade_bake")?;
+        let quad = Quad::rect(source.clone(), [0.0, 0.0, source.width as f32, source.height as f32], [1.0; 4]);
+        let reuse = self.vertex_reuse.borrow_mut().pop().unwrap_or_default();
+        let vertices = quad_vertices_reusing(
+            &quad,
+            [source.width as f32, source.height as f32],
+            [pw as f32 / source.width as f32, ph as f32 / source.height as f32],
+            None,
+            reuse,
+        )?;
+        let params = [gp[0], gp[1], gp[2], gp[3], 0.0, 0.0, 0.0, 0.0];
+        let work = executed_work::DrawWork::prepare(
+            EffectShader::GradeLut,
+            EffectBlend::Opaque,
+            params,
+            &vertices,
+            [pw, ph],
+            scene_kind(&target.tex.native),
+        );
+        let mut commands = [
+            Command::Begin { target: target.tex.native.clone(), clear: None, producer_clip: None },
+            Command::Draw {
+                work,
+                vertices,
+                shader: EffectShader::GradeLut,
+                blend: EffectBlend::Opaque,
+                textures: [
+                    Some(source.native.clone()),
+                    Some(lut),
+                    None,
+                    Some(self.soft_lut.clone()),
+                ],
+                params,
+            },
+            Command::End,
+        ];
+        let submitted = execute(&self.device, &commands);
+        if let Command::Draw { vertices, .. } = &mut commands[1] {
+            self.vertex_reuse.borrow_mut().push(std::mem::take(vertices));
+        }
+        submitted?;
+        target.tex.native.changed();
+        Ok(target.tex)
     }
 
     pub fn upload(&self, width: u32, height: u32, data: Upload<'_>, label: &str) -> TexRef {
@@ -1561,7 +1870,7 @@ impl Renderer {
         let mut cache = self.device.deferred.borrow_mut();
         cache.retain(|weak| weak.strong_count() != 0);
         cache.push(Rc::downgrade(&native));
-        Ok(Arc::new(GpuTexture { native, width: logical[0], height: logical[1], sparse_coverage: None, story_tiles: Vec::new() }))
+        Ok(Arc::new(GpuTexture { native, width: logical[0], height: logical[1], sparse_coverage: None, story_tiles: Vec::new(), grade_params: None }))
     }
 
     pub fn owns_texture(&self, tex: &GpuTexture) -> bool {
@@ -1668,6 +1977,7 @@ impl Renderer {
     /// After the old scene releases its owners, evict reloadable backings and
     /// return empty native pages. Reusable scene/display targets stay allocated.
     pub fn vita_release_load_residency(&self) -> Result<usize> {
+        self.device.clear_graded_bake_cache();
         let before = self.device.resident_deferred_bytes.get();
         let resident = self.device.deferred.borrow().iter().filter_map(Weak::upgrade)
             .filter(|texture| texture.id.borrow().is_some()).collect::<Vec<_>>();
@@ -2079,7 +2389,7 @@ impl Renderer {
         } else { None };
         let available = |id: u32| -> Result<bool> {
             if let Some(bits) = capabilities {
-                Ok(id < 108 && bits[(id / 64) as usize] & (1 << (id % 64)) != 0)
+                Ok(id < 110 && bits[(id / 64) as usize] & (1 << (id % 64)) != 0)
             } else {
                 self.device.call(|g| g.shader_available(id))
             }
@@ -2123,6 +2433,7 @@ impl Renderer {
             && !target.tex.native.srgb && available(27)?;
         let batched_rim = available(28)?;
         let plain_sprite = available(22)?;
+        let sprite_graded = available(EffectShader::SpriteGraded as u32)?;
         let normal_multiply = plain_sprite && fetch_plain_normal && !target.tex.native.srgb
             && knife_perf::optimizations::enabled(knife_perf::optimizations::PS_NORMAL_MULTIPLY);
         let (normal_multiply_single, normal_multiply_dual) = if normal_multiply {
@@ -2221,7 +2532,11 @@ impl Renderer {
                             knife_perf::add(Metric::StoryTileClipReject, 0, 1);
                             continue;
                         }
-                        expanded.push(Quad { tex: tile.tex.clone(), pos, uv, ..q.clone() });
+                        let tile_tex = match q.tex.grade_params {
+                            Some(gp) => GpuTexture::with_grade_params(&tile.tex, gp),
+                            None => tile.tex.clone(),
+                        };
+                        expanded.push(Quad { tex: tile_tex, pos, uv, ..q.clone() });
                     }
                     knife_perf::add(Metric::StoryTileDraw, 0, (expanded.len() - first) as u64);
                 }
@@ -2229,11 +2544,35 @@ impl Renderer {
             expanded
         });
         let quads = expanded.as_deref().unwrap_or(quads);
-        ensure!(quads.len() <= MAX_FRAME_COMMANDS / 3, "too many visible story tiles for a Vita frame");
         let viewport_reject = knife_perf::optimizations::enabled(knife_perf::optimizations::VIEWPORT_REJECT);
+        let outside = |q: &Quad| viewport_reject && outside_viewport(q.pos, [tw, th]);
+        let grade_lut_tex = self.grade_lut.borrow().clone();
+        let sprite_graded = sprite_graded && grade_lut_tex.is_some();
+        // Pre-bake any visible graded texture that cannot take the zero-VRAM single-pass SpriteGraded path
+        // (e.g. PS blend, rule mask, haze, soft edge, or non-Sprite shade).
+        let needs_complex_grade = |q: &Quad| -> bool {
+            !outside(q)
+                && q.tex.grade_params.is_some()
+                && (!sprite_graded
+                    || matches!(q.blend, Blend::Ps(_))
+                    || !plain_ps_source(q))
+        };
+        let resolved_quads = quads.iter().any(needs_complex_grade).then(|| -> Result<Vec<Quad>> {
+            let mut out = Vec::with_capacity(quads.len());
+            for q in quads {
+                if let Some(gp) = q.tex.grade_params && needs_complex_grade(q) {
+                    let baked = self.resolve_graded_in_encoder(encoder, &q.tex, gp)?;
+                    out.push(Quad { tex: baked, ..q.clone() });
+                } else {
+                    out.push(q.clone());
+                }
+            }
+            Ok(out)
+        }).transpose()?;
+        let quads = resolved_quads.as_deref().unwrap_or(quads);
+        ensure!(quads.len() <= MAX_FRAME_COMMANDS / 3, "too many visible story tiles for a Vita frame");
         let transparent_draw_reject = target.tex.native.stage_target.get()
             && knife_perf::optimizations::enabled(knife_perf::optimizations::TRANSPARENT_DRAW_REJECT);
-        let outside = |q: &Quad| viewport_reject && outside_viewport(q.pos, [tw, th]);
         let has_ps = quads.iter().any(|q| !outside(q) && matches!(q.blend, Blend::Ps(op)
             if !ps18_direct(q) && ps_shader(q, op).is_none()));
         let backdrop = if has_ps {
@@ -2441,18 +2780,19 @@ impl Renderer {
                 // PS NoAlpha (op18), without Fill, is exactly fs_noalpha:
                 // its formula ignores destination, rule and all alpha terms.
                 let direct_ps = ps18_direct(q);
-                let (shader, rule, params) = if direct_ps {
-                    (EffectShader::NoAlpha, None, [18.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -18.0])
+                let (shader, tex1, rule, params) = if direct_ps {
+                    (EffectShader::NoAlpha, self.white.native.clone(), None, [18.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -18.0])
                 } else if q.masked {
                     // Mask arrives as tex2 and is sampled in canvas space by the shader.
                     match &q.rule {
-                        Some(mask) => (EffectShader::SpriteMask, Some(mask.tex.native.clone()),
+                        Some(mask) => (EffectShader::SpriteMask, self.white.native.clone(), Some(mask.tex.native.clone()),
                             [0.0, 0.0, pw as f32, ph as f32, 0.0, 0.0, 0.0, 0.0]),
-                        None => (source_shader(q), None, [0.0; 8]),
+                        None => (source_shader(q), self.white.native.clone(), None, [0.0; 8]),
                     }
                 } else { match &q.rule {
                     Some(mask) => (
                         EffectShader::Rule,
+                        self.white.native.clone(),
                         Some(mask.tex.native.clone()),
                         [
                             mask.progress,
@@ -2465,7 +2805,22 @@ impl Renderer {
                             0.0,
                         ],
                     ),
-                    None => (source_shader(q), None, [0.0; 8]),
+                    None => {
+                        if let Some(gp) = q.tex.grade_params
+                            && sprite_graded
+                            && plain_ps_source(q)
+                            && let Some(lut) = &grade_lut_tex
+                        {
+                            (
+                                EffectShader::SpriteGraded,
+                                lut.clone(),
+                                None,
+                                [gp[0], gp[1], gp[2], gp[3], 0.0, 0.0, 0.0, 0.0],
+                            )
+                        } else {
+                            (source_shader(q), self.white.native.clone(), None, [0.0; 8])
+                        }
+                    }
                 } };
                 commands.push(Command::Draw {
                     work: executed_work::DrawWork::pending(),
@@ -2474,7 +2829,7 @@ impl Renderer {
                     blend: if direct_ps { EffectBlend::Opaque } else { effect_blend(q.blend) },
                     textures: [
                         Some(q.tex.native.clone()),
-                        Some(self.white.native.clone()),
+                        Some(tex1),
                         rule,
                         Some(self.soft_lut.clone()),
                     ],
@@ -3058,6 +3413,7 @@ fn make_texture_inner(
         height: logical[1],
         sparse_coverage: None,
         story_tiles: Vec::new(),
+        grade_params: None,
     }))
 }
 
@@ -3165,9 +3521,14 @@ fn reserve_cdram(
     let mut available = device.call(|g| g.available_cdram()).context("querying native CDRAM allowance")?;
     if fits_cache()? && available >= peak { return Ok(()); }
     if available < peak {
+        // Drop optional GPU-baked grade targets first before evicting deferred atlases.
+        device.clear_graded_bake_cache();
         // Logical eviction can precede physical completion. Wait only under
         // real memory pressure, then account the actually reclaimed storage.
-        device.call(|g| g.reclaim_retired(true))?;
+        device.call(|g| {
+            g.reclaim_retired(true)?;
+            g.trim_texture_pages()
+        })?;
         available = device.call(|g| g.available_cdram())?;
         if fits_cache()? && available >= peak { return Ok(()); }
     }
@@ -3237,7 +3598,12 @@ fn allocate_texture_with_recovery(device: &Device, pinned: &HashSet<*const Nativ
         Err(error) => error,
     };
     if !device.gxm.borrow().texture_allocation_failed() { return Err(error); }
-    device.call(|g| g.reclaim_retired(true)).context("recovering native texture allocation")?;
+    // Release optional GPU-baked grade targets before draining and retrying.
+    device.clear_graded_bake_cache();
+    device.call(|g| {
+        g.reclaim_retired(true)?;
+        g.trim_texture_pages()
+    }).context("recovering native texture allocation")?;
     match device.call(&mut allocate) {
         Ok(id) => return Ok(id),
         Err(next) => error = next,
@@ -3246,9 +3612,16 @@ fn allocate_texture_with_recovery(device: &Device, pinned: &HashSet<*const Nativ
     let mut attempts = 2;
     // A persistent driver failure must not churn the complete cache or stall
     // the main thread indefinitely. Ordinary successful allocations skip this.
-    for victim in evictable_deferred(device, pinned).into_iter().take(8) {
+    // Prefer >= 256 KiB textures owning dedicated CDRAM memblocks so each
+    // bounded eviction returns real physical pages to the kernel.
+    let mut victims = evictable_deferred(device, pinned);
+    victims.sort_by_key(|t| t.allocation_bytes().map_or(true, |b| b < 256 * 1024));
+    for victim in victims.into_iter().take(8) {
         evict_deferred(device, &victim)?;
-        device.call(|g| g.reclaim_retired(true)).context("retiring idle texture for allocation recovery")?;
+        device.call(|g| {
+            g.reclaim_retired(true)?;
+            g.trim_texture_pages()
+        }).context("retiring idle texture for allocation recovery")?;
         attempts += 1;
         match device.call(&mut allocate) {
             Ok(id) => return Ok(id),
@@ -3886,7 +4259,7 @@ fn quad_vertices_inner(q: &Quad, [tw, th]: [f32; 2], scale: [f32; 2],
             let [w, h] = q.tex.physical_size().map(|v| v as f32);
             let point = match plan {
                 SparseCoveragePlan::Img0436 => sparse_coverage::point,
-                SparseCoveragePlan::Live(_) => sparse_coverage::axis_aligned_point,
+                SparseCoveragePlan::Live(_) | SparseCoveragePlan::Kcov(_) => sparse_coverage::axis_aligned_point,
                 SparseCoveragePlan::OpaqueMask(_) => unreachable!("opacity-only source"),
             };
             for &[x0, y0, x1, y1] in rectangles {
