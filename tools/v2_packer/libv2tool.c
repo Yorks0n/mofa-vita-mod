@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -488,4 +489,594 @@ void v2_decode_dsp_channel(const uint8_t *src, uint32_t src_len, uint32_t sample
         }
     }
     for (; i < samples; ++i) dst[(size_t)i * stride + ch_offset] = 0;
+}
+
+/* ============================================================================
+ * Switch BNTX Tegra deswizzle, BC4 decode, associated-alpha Lanczos3 resize,
+ * and single-pass perceptual BC1/BC3 Vita GXM Morton-swizzled GXT encoder.
+ * ============================================================================ */
+
+int32_t v2_tegra_deswizzle(const uint8_t *src, uint32_t src_len,
+                           uint8_t *dst, uint32_t wb, uint32_t hb,
+                           uint32_t bpb, uint32_t bh) {
+    if (!src || !dst || !wb || !hb || !bpb || !bh) return -1;
+    uint32_t gobs = (wb * bpb + 63u) / 64u;
+    for (uint32_t y = 0; y < hb; ++y) {
+        uint32_t y_blk = (y / (8u * bh)) * 512u * bh * gobs
+                       + ((y % (8u * bh)) / 8u) * 512u
+                       + ((y % 8u) / 2u) * 64u
+                       + (y % 2u) * 16u;
+        for (uint32_t x = 0; x < wb; ++x) {
+            uint32_t xb = x * bpb;
+            size_t addr = (size_t)y_blk
+                        + (size_t)(xb / 64u) * 512u * bh
+                        + (size_t)((xb % 64u) / 32u) * 256u
+                        + (size_t)((xb % 32u) / 16u) * 32u
+                        + (size_t)(xb % 16u);
+            if (addr + bpb > (size_t)src_len) return -2;
+            memcpy(dst + ((size_t)y * wb + x) * bpb, src + addr, bpb);
+        }
+    }
+    return 0;
+}
+
+void v2_decode_bc4(const uint8_t *linear, uint32_t w, uint32_t h, uint8_t *out_rgba) {
+    static const int32_t six[6] = {9363, 18724, 28086, 37450, 46812, 56173};
+    static const int32_t four[4] = {13107, 26215, 39321, 52429};
+    uint32_t wb = (w + 3u) / 4u, hb = (h + 3u) / 4u;
+    for (uint32_t by = 0; by < hb; ++by) {
+        for (uint32_t bx = 0; bx < wb; ++bx) {
+            const uint8_t *blk = linear + ((size_t)by * wb + bx) * 8u;
+            int32_t a = blk[0], b = blk[1];
+            uint8_t pal[8];
+            pal[0] = (uint8_t)a;
+            pal[1] = (uint8_t)b;
+            if (a > b) {
+                for (int i = 0; i < 6; ++i)
+                    pal[i + 2] = (uint8_t)((six[5 - i] * a + six[i] * b + 32768) >> 16);
+            } else {
+                for (int i = 0; i < 4; ++i)
+                    pal[i + 2] = (uint8_t)((four[3 - i] * a + four[i] * b + 32768) >> 16);
+                pal[6] = 0;
+                pal[7] = 255;
+            }
+            uint64_t bits = 0;
+            for (int i = 0; i < 6; ++i) bits |= (uint64_t)blk[i + 2] << (8 * i);
+            for (uint32_t py = 0; py < 4; ++py) {
+                uint32_t yy = by * 4u + py;
+                if (yy >= h) continue;
+                for (uint32_t px = 0; px < 4; ++px) {
+                    uint32_t xx = bx * 4u + px;
+                    if (xx >= w) continue;
+                    uint8_t v = pal[(bits >> (3 * (py * 4u + px))) & 7u];
+                    uint8_t *p = out_rgba + ((size_t)yy * w + xx) * 4u;
+                    p[0] = v; p[1] = v; p[2] = v; p[3] = 255;
+                }
+            }
+        }
+    }
+}
+
+static inline float lanczos3_kernel(float x) {
+    x = fabsf(x);
+    if (x < 1e-6f) return 1.0f;
+    if (x >= 3.0f) return 0.0f;
+    const float pi = 3.14159265358979323846f;
+    float px = pi * x;
+    float px3 = px / 3.0f;
+    return (sinf(px) / px) * (sinf(px3) / px3);
+}
+
+typedef struct {
+    int32_t *bounds; /* 2 * dst_len: [start, count] */
+    float *weights;
+    int32_t max_k;
+} Filter1D;
+
+static int build_lanczos3_filter(Filter1D *f, uint32_t src_len, uint32_t dst_len) {
+    float scale = (float)src_len / (float)dst_len;
+    float filter_scale = scale > 1.0f ? scale : 1.0f;
+    float support = 3.0f * filter_scale;
+    int32_t ksize = (int32_t)ceilf(support) * 2 + 2;
+    f->bounds = (int32_t *)malloc((size_t)dst_len * 2 * sizeof(int32_t));
+    f->weights = (float *)malloc((size_t)dst_len * (size_t)ksize * sizeof(float));
+    f->max_k = ksize;
+    if (!f->bounds || !f->weights) {
+        free(f->bounds); free(f->weights);
+        f->bounds = NULL; f->weights = NULL;
+        return -1;
+    }
+    for (uint32_t i = 0; i < dst_len; ++i) {
+        float center = ((float)i + 0.5f) * scale;
+        int32_t left = (int32_t)floorf(center - support);
+        int32_t right = (int32_t)ceilf(center + support);
+        if (left < 0) left = 0;
+        if (right > (int32_t)src_len) right = (int32_t)src_len;
+        int32_t count = right - left;
+        if (count > ksize) count = ksize;
+        float *w = f->weights + (size_t)i * (size_t)ksize;
+        float sum = 0.0f;
+        for (int32_t k = 0; k < count; ++k) {
+            float d = ((float)(left + k) + 0.5f - center) / filter_scale;
+            float kw = lanczos3_kernel(d);
+            w[k] = kw;
+            sum += kw;
+        }
+        if (fabsf(sum) > 1e-8f) {
+            float inv = 1.0f / sum;
+            for (int32_t k = 0; k < count; ++k) w[k] *= inv;
+        }
+        f->bounds[i * 2 + 0] = left;
+        f->bounds[i * 2 + 1] = count;
+    }
+    return 0;
+}
+
+static void free_filter(Filter1D *f) {
+    free(f->bounds); free(f->weights);
+    f->bounds = NULL; f->weights = NULL;
+}
+
+static inline uint8_t clamp_u8(float v) {
+    if (v <= 0.0f) return 0;
+    if (v >= 255.0f) return 255;
+    return (uint8_t)lroundf(v);
+}
+
+int32_t v2_resize_lanczos3_rgba(const uint8_t *src, uint32_t sw, uint32_t sh,
+                                uint8_t *dst, uint32_t dw, uint32_t dh) {
+    if (!src || !dst || !sw || !sh || !dw || !dh) return -1;
+    if (sw == dw && sh == dh) {
+        memcpy(dst, src, (size_t)sw * sh * 4u);
+        return 0;
+    }
+    int opaque = 1;
+    size_t npx = (size_t)sw * sh;
+    for (size_t i = 0; i < npx; ++i) {
+        if (src[i * 4u + 3u] != 255u) { opaque = 0; break; }
+    }
+    Filter1D fx, fy;
+    if (build_lanczos3_filter(&fx, sw, dw) != 0) return -2;
+    if (build_lanczos3_filter(&fy, sh, dh) != 0) { free_filter(&fx); return -2; }
+
+    if (opaque) {
+        float *tmp = (float *)malloc((size_t)sh * dw * 3u * sizeof(float));
+        if (!tmp) { free_filter(&fx); free_filter(&fy); return -3; }
+        for (uint32_t y = 0; y < sh; ++y) {
+            const uint8_t *srow = src + (size_t)y * sw * 4u;
+            float *trow = tmp + (size_t)y * dw * 3u;
+            for (uint32_t x = 0; x < dw; ++x) {
+                int32_t left = fx.bounds[x * 2], cnt = fx.bounds[x * 2 + 1];
+                const float *w = fx.weights + (size_t)x * (size_t)fx.max_k;
+                float r = 0, g = 0, b = 0;
+                for (int32_t k = 0; k < cnt; ++k) {
+                    const uint8_t *p = srow + (size_t)(left + k) * 4u;
+                    float wk = w[k];
+                    r += wk * p[0]; g += wk * p[1]; b += wk * p[2];
+                }
+                trow[x * 3u + 0u] = r; trow[x * 3u + 1u] = g; trow[x * 3u + 2u] = b;
+            }
+        }
+        for (uint32_t y = 0; y < dh; ++y) {
+            int32_t top = fy.bounds[y * 2], cnt = fy.bounds[y * 2 + 1];
+            const float *w = fy.weights + (size_t)y * (size_t)fy.max_k;
+            uint8_t *drow = dst + (size_t)y * dw * 4u;
+            for (uint32_t x = 0; x < dw; ++x) {
+                float r = 0, g = 0, b = 0;
+                for (int32_t k = 0; k < cnt; ++k) {
+                    const float *tp = tmp + ((size_t)(top + k) * dw + x) * 3u;
+                    float wk = w[k];
+                    r += wk * tp[0]; g += wk * tp[1]; b += wk * tp[2];
+                }
+                drow[x * 4u + 0u] = clamp_u8(r);
+                drow[x * 4u + 1u] = clamp_u8(g);
+                drow[x * 4u + 2u] = clamp_u8(b);
+                drow[x * 4u + 3u] = 255u;
+            }
+        }
+        free(tmp);
+    } else {
+        /* 7 channels in temp: premult R,G,B, alpha, and plain R,G,B (for hidden RGB at alpha==0) */
+        float *tmp = (float *)malloc((size_t)sh * dw * 7u * sizeof(float));
+        if (!tmp) { free_filter(&fx); free_filter(&fy); return -3; }
+        for (uint32_t y = 0; y < sh; ++y) {
+            const uint8_t *srow = src + (size_t)y * sw * 4u;
+            float *trow = tmp + (size_t)y * dw * 7u;
+            for (uint32_t x = 0; x < dw; ++x) {
+                int32_t left = fx.bounds[x * 2], cnt = fx.bounds[x * 2 + 1];
+                const float *w = fx.weights + (size_t)x * (size_t)fx.max_k;
+                float pr = 0, pg = 0, pb = 0, pa = 0, ur = 0, ug = 0, ub = 0;
+                for (int32_t k = 0; k < cnt; ++k) {
+                    const uint8_t *p = srow + (size_t)(left + k) * 4u;
+                    float wk = w[k];
+                    float a = p[3] * (1.0f / 255.0f);
+                    float wa = wk * a;
+                    pr += wa * p[0]; pg += wa * p[1]; pb += wa * p[2]; pa += wa;
+                    ur += wk * p[0]; ug += wk * p[1]; ub += wk * p[2];
+                }
+                float *tp = trow + (size_t)x * 7u;
+                tp[0] = pr; tp[1] = pg; tp[2] = pb; tp[3] = pa;
+                tp[4] = ur; tp[5] = ug; tp[6] = ub;
+            }
+        }
+        for (uint32_t y = 0; y < dh; ++y) {
+            int32_t top = fy.bounds[y * 2], cnt = fy.bounds[y * 2 + 1];
+            const float *w = fy.weights + (size_t)y * (size_t)fy.max_k;
+            uint8_t *drow = dst + (size_t)y * dw * 4u;
+            for (uint32_t x = 0; x < dw; ++x) {
+                float pr = 0, pg = 0, pb = 0, pa = 0, ur = 0, ug = 0, ub = 0;
+                for (int32_t k = 0; k < cnt; ++k) {
+                    const float *tp = tmp + ((size_t)(top + k) * dw + x) * 7u;
+                    float wk = w[k];
+                    pr += wk * tp[0]; pg += wk * tp[1]; pb += wk * tp[2]; pa += wk * tp[3];
+                    ur += wk * tp[4]; ug += wk * tp[5]; ub += wk * tp[6];
+                }
+                float ac = pa < 0.0f ? 0.0f : (pa > 1.0f ? 1.0f : pa);
+                float r, g, b;
+                if (ac > (1.0f / 510.0f)) {
+                    float inv = 1.0f / (pa > 1e-8f ? pa : 1e-8f);
+                    r = pr * inv; g = pg * inv; b = pb * inv;
+                } else {
+                    r = ur; g = ug; b = ub;
+                }
+                drow[x * 4u + 0u] = clamp_u8(r);
+                drow[x * 4u + 1u] = clamp_u8(g);
+                drow[x * 4u + 2u] = clamp_u8(b);
+                drow[x * 4u + 3u] = clamp_u8(ac * 255.0f);
+            }
+        }
+        free(tmp);
+    }
+    free_filter(&fx);
+    free_filter(&fy);
+    return 0;
+}
+
+static inline uint32_t next_pow2_u32(uint32_t v) {
+    uint32_t p = 4u;
+    while (p < v && p < 4096u) p <<= 1;
+    return p;
+}
+
+static inline uint32_t morton_spread(uint32_t x) {
+    x = (x | (x << 8)) & 0x00ff00ffu;
+    x = (x | (x << 4)) & 0x0f0f0f0fu;
+    x = (x | (x << 2)) & 0x33333333u;
+    x = (x | (x << 1)) & 0x55555555u;
+    return x;
+}
+
+static inline uint16_t pack_rgb565(float r, float g, float b) {
+    int ir = (int)lroundf(fminf(255.0f, fmaxf(0.0f, r)));
+    int ig = (int)lroundf(fminf(255.0f, fmaxf(0.0f, g)));
+    int ib = (int)lroundf(fminf(255.0f, fmaxf(0.0f, b)));
+    return (uint16_t)((((ir * 31 + 127) / 255) << 11)
+                    | (((ig * 63 + 127) / 255) << 5)
+                    |  ((ib * 31 + 127) / 255));
+}
+
+static inline void unpack_rgb565(uint16_t c, float out[3]) {
+    uint32_t r = (c >> 11) & 31u, g = (c >> 5) & 63u, b = c & 31u;
+    out[0] = (float)((r << 3) | (r >> 2));
+    out[1] = (float)((g << 2) | (g >> 4));
+    out[2] = (float)((b << 3) | (b >> 2));
+}
+
+static double eval_rgb_block(uint16_t e0, uint16_t e1, const float pix[16][3],
+                             const float pw[16], uint32_t *out_idx,
+                             uint16_t *out_e0, uint16_t *out_e1) {
+    if (e0 < e1) { uint16_t t = e0; e0 = e1; e1 = t; }
+    *out_e0 = e0; *out_e1 = e1;
+    float p[4][3];
+    unpack_rgb565(e0, p[0]);
+    unpack_rgb565(e1, p[1]);
+    if (e0 > e1) {
+        for (int c = 0; c < 3; ++c) {
+            p[2][c] = floorf((2.0f * p[0][c] + p[1][c]) / 3.0f);
+            p[3][c] = floorf((p[0][c] + 2.0f * p[1][c]) / 3.0f);
+        }
+    } else {
+        for (int c = 0; c < 3; ++c) {
+            p[2][c] = p[0][c];
+            p[3][c] = p[0][c];
+        }
+    }
+    int nchoice = (e0 > e1) ? 4 : 1;
+    uint32_t idx = 0;
+    double err = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        double best = 1e30;
+        uint32_t bi = 0;
+        for (int j = 0; j < nchoice; ++j) {
+            double dr = pix[i][0] - p[j][0];
+            double dg = pix[i][1] - p[j][1];
+            double db = pix[i][2] - p[j][2];
+            double d = 3.0 * dr * dr + 6.0 * dg * dg + 1.0 * db * db;
+            if (d < best) { best = d; bi = (uint32_t)j; }
+        }
+        idx |= bi << (2 * i);
+        err += best * (double)pw[i];
+    }
+    *out_idx = idx;
+    return err;
+}
+
+static void encode_dxt_rgb_block(const uint8_t rgba[64], int alpha_weighted, uint8_t out[8]) {
+    float pix[16][3], pw[16];
+    float wsum = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        pix[i][0] = rgba[i * 4 + 0];
+        pix[i][1] = rgba[i * 4 + 1];
+        pix[i][2] = rgba[i * 4 + 2];
+        float a = alpha_weighted ? (rgba[i * 4 + 3] * (1.0f / 255.0f)) : 1.0f;
+        pw[i] = a * a;
+        wsum += pw[i];
+    }
+    if (wsum < 1e-6f) {
+        for (int i = 0; i < 16; ++i) pw[i] = 1.0f;
+        wsum = 16.0f;
+    }
+
+    float mean[3] = {0, 0, 0};
+    for (int i = 0; i < 16; ++i)
+        for (int c = 0; c < 3; ++c) mean[c] += pw[i] * pix[i][c];
+    for (int c = 0; c < 3; ++c) mean[c] /= wsum;
+
+    /* Weighted covariance in perceptual space (sqrt(3), sqrt(6), 1) */
+    const float sc[3] = {1.7320508f, 2.4494897f, 1.0f};
+    float cov[6] = {0}; /* xx, xy, xz, yy, yz, zz */
+    float lo[3] = {255, 255, 255}, hi[3] = {0, 0, 0};
+    for (int i = 0; i < 16; ++i) {
+        if (pw[i] <= 0.0f) continue;
+        float d[3];
+        for (int c = 0; c < 3; ++c) {
+            if (pix[i][c] < lo[c]) lo[c] = pix[i][c];
+            if (pix[i][c] > hi[c]) hi[c] = pix[i][c];
+            d[c] = (pix[i][c] - mean[c]) * sc[c];
+        }
+        float w = pw[i];
+        cov[0] += w * d[0] * d[0]; cov[1] += w * d[0] * d[1]; cov[2] += w * d[0] * d[2];
+        cov[3] += w * d[1] * d[1]; cov[4] += w * d[1] * d[2]; cov[5] += w * d[2] * d[2];
+    }
+
+    uint16_t best_e0 = 0, best_e1 = 0;
+    uint32_t best_idx = 0;
+    double best_err = 1e30;
+
+    if (hi[0] == lo[0] && hi[1] == lo[1] && hi[2] == lo[2]) {
+        uint16_t c = pack_rgb565(mean[0], mean[1], mean[2]);
+        wr16(out, c); wr16(out + 2, c); wr32(out + 4, 0);
+        return;
+    }
+
+    /* Power iteration for principal axis */
+    float ax[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+    for (int c = 0; c < 3; ++c) ax[c] *= sc[c];
+    for (int it = 0; it < 6; ++it) {
+        float nx = cov[0] * ax[0] + cov[1] * ax[1] + cov[2] * ax[2];
+        float ny = cov[1] * ax[0] + cov[3] * ax[1] + cov[4] * ax[2];
+        float nz = cov[2] * ax[0] + cov[4] * ax[1] + cov[5] * ax[2];
+        float nrm = sqrtf(nx * nx + ny * ny + nz * nz);
+        if (nrm < 1e-8f) break;
+        ax[0] = nx / nrm; ax[1] = ny / nrm; ax[2] = nz / nrm;
+    }
+
+    int imin = 0, imax = 0;
+    float pmin = 1e30f, pmax = -1e30f;
+    for (int i = 0; i < 16; ++i) {
+        if (pw[i] <= 0.0f) continue;
+        float proj = (pix[i][0] - mean[0]) * sc[0] * ax[0]
+                   + (pix[i][1] - mean[1]) * sc[1] * ax[1]
+                   + (pix[i][2] - mean[2]) * sc[2] * ax[2];
+        if (proj < pmin) { pmin = proj; imin = i; }
+        if (proj > pmax) { pmax = proj; imax = i; }
+    }
+
+    /* Try PCA extremes + bounding box extremes as initial seeds */
+    uint16_t seeds[2][2] = {
+        {pack_rgb565(pix[imax][0], pix[imax][1], pix[imax][2]),
+         pack_rgb565(pix[imin][0], pix[imin][1], pix[imin][2])},
+        {pack_rgb565(hi[0], hi[1], hi[2]), pack_rgb565(lo[0], lo[1], lo[2])}
+    };
+    for (int s = 0; s < 2; ++s) {
+        uint16_t te0, te1; uint32_t tidx;
+        double e = eval_rgb_block(seeds[s][0], seeds[s][1], pix, pw, &tidx, &te0, &te1);
+        if (e < best_err) { best_err = e; best_e0 = te0; best_e1 = te1; best_idx = tidx; }
+    }
+
+    /* 4 rounds of weighted least-squares endpoint optimization */
+    static const float wt_a[4] = {1.0f, 0.0f, 2.0f / 3.0f, 1.0f / 3.0f};
+    for (int it = 0; it < 4; ++it) {
+        double aa = 0, bb = 0, ab = 0;
+        double axr[3] = {0}, bxr[3] = {0};
+        for (int i = 0; i < 16; ++i) {
+            uint32_t ix = (best_idx >> (2 * i)) & 3u;
+            double a = wt_a[ix], b = 1.0 - a, w = pw[i];
+            aa += w * a * a; bb += w * b * b; ab += w * a * b;
+            for (int c = 0; c < 3; ++c) {
+                axr[c] += w * a * pix[i][c];
+                bxr[c] += w * b * pix[i][c];
+            }
+        }
+        double det = aa * bb - ab * ab;
+        if (det <= 1e-6) break;
+        float c0[3], c1[3];
+        for (int c = 0; c < 3; ++c) {
+            c0[c] = (float)((axr[c] * bb - bxr[c] * ab) / det);
+            c1[c] = (float)((bxr[c] * aa - axr[c] * ab) / det);
+        }
+        uint16_t te0, te1; uint32_t tidx;
+        double e = eval_rgb_block(pack_rgb565(c0[0], c0[1], c0[2]),
+                                  pack_rgb565(c1[0], c1[1], c1[2]),
+                                  pix, pw, &tidx, &te0, &te1);
+        if (e + 1e-6 < best_err) { best_err = e; best_e0 = te0; best_e1 = te1; best_idx = tidx; }
+        else break;
+    }
+
+    /* +-1 RGB565 coordinate polish */
+    for (int ep = 0; ep < 2 && best_err > 0.0; ++ep) {
+        uint16_t cur = (ep == 0) ? best_e0 : best_e1;
+        int cr = (cur >> 11) & 31, cg = (cur >> 5) & 63, cb = cur & 31;
+        static const int deltas[6][3] = {
+            {-1,0,0}, {1,0,0}, {0,-1,0}, {0,1,0}, {0,0,-1}, {0,0,1}
+        };
+        for (int d = 0; d < 6; ++d) {
+            int nr = cr + deltas[d][0], ng = cg + deltas[d][1], nb = cb + deltas[d][2];
+            if (nr < 0 || nr > 31 || ng < 0 || ng > 63 || nb < 0 || nb > 31) continue;
+            uint16_t cand = (uint16_t)((nr << 11) | (ng << 5) | nb);
+            uint16_t te0, te1; uint32_t tidx;
+            double e = eval_rgb_block(ep == 0 ? cand : best_e0,
+                                      ep == 1 ? cand : best_e1,
+                                      pix, pw, &tidx, &te0, &te1);
+            if (e + 1e-6 < best_err) {
+                best_err = e; best_e0 = te0; best_e1 = te1; best_idx = tidx;
+            }
+        }
+    }
+
+    wr16(out, best_e0);
+    wr16(out + 2, best_e1);
+    wr32(out + 4, best_idx);
+}
+
+static uint64_t eval_alpha_mode(uint8_t a0, uint8_t a1, const uint8_t alphas[16], uint64_t *out_bits) {
+    uint8_t pal[8];
+    pal[0] = a0; pal[1] = a1;
+    if (a0 > a1) {
+        for (int i = 0; i < 6; ++i)
+            pal[i + 2] = (uint8_t)(((6 - i) * (int)a0 + (1 + i) * (int)a1 + 3) / 7);
+    } else {
+        for (int i = 0; i < 4; ++i)
+            pal[i + 2] = (uint8_t)(((4 - i) * (int)a0 + (1 + i) * (int)a1 + 2) / 5);
+        pal[6] = 0;
+        pal[7] = 255;
+    }
+    uint64_t bits = 0, err = 0;
+    for (int i = 0; i < 16; ++i) {
+        int a = alphas[i];
+        int best_d = 1 << 30, bi = 0;
+        for (int j = 0; j < 8; ++j) {
+            int d = a - (int)pal[j];
+            int d2 = d * d;
+            if (d2 < best_d) { best_d = d2; bi = j; }
+        }
+        bits |= (uint64_t)bi << (3 * i);
+        err += (uint64_t)best_d;
+    }
+    *out_bits = bits;
+    return err;
+}
+
+static void encode_dxt5_alpha_block(const uint8_t rgba[64], uint8_t out[8]) {
+    uint8_t a[16];
+    uint8_t lo = 255, hi = 0;
+    uint8_t lo_mid = 255, hi_mid = 0;
+    int has_mid = 0;
+    for (int i = 0; i < 16; ++i) {
+        uint8_t v = rgba[i * 4 + 3];
+        a[i] = v;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+        if (v > 0 && v < 255) {
+            has_mid = 1;
+            if (v < lo_mid) lo_mid = v;
+            if (v > hi_mid) hi_mid = v;
+        }
+    }
+    if (lo == hi) {
+        out[0] = lo; out[1] = lo;
+        memset(out + 2, 0, 6);
+        return;
+    }
+    /* Mode 8-alpha (a0 > a1) */
+    uint64_t bits8 = 0;
+    uint64_t err8 = eval_alpha_mode(hi, lo, a, &bits8);
+    uint8_t best0 = hi, best1 = lo;
+    uint64_t best_bits = bits8, best_err = err8;
+
+    /* Mode 6-alpha (a0 <= a1, preserves exact 0 and 255) */
+    uint8_t m0 = has_mid ? lo_mid : 0;
+    uint8_t m1 = has_mid ? hi_mid : 255;
+    if (m0 > m1) { uint8_t t = m0; m0 = m1; m1 = t; }
+    uint64_t bits6 = 0;
+    uint64_t err6 = eval_alpha_mode(m0, m1, a, &bits6);
+    if (err6 < best_err) {
+        best_err = err6; best0 = m0; best1 = m1; best_bits = bits6;
+    }
+    out[0] = best0;
+    out[1] = best1;
+    for (int i = 0; i < 6; ++i) out[2 + i] = (uint8_t)((best_bits >> (8 * i)) & 0xFFu);
+}
+
+int32_t v2_encode_gxt_dxt(const uint8_t *rgba, uint32_t w, uint32_t h, int force_bc3,
+                          uint8_t *out_gxt, uint32_t out_cap, uint32_t *out_fmt) {
+    if (!rgba || !out_gxt || !w || !h || w > 2048u || h > 2048u) return -1;
+    int opaque = !force_bc3;
+    if (opaque) {
+        size_t npx = (size_t)w * h;
+        for (size_t i = 0; i < npx; ++i) {
+            if (rgba[i * 4u + 3u] != 255u) { opaque = 0; break; }
+        }
+    }
+    uint32_t bw = next_pow2_u32(w);
+    uint32_t bh = next_pow2_u32(h);
+    uint32_t wb = bw / 4u, hb = bh / 4u;
+    uint32_t bpe = opaque ? 8u : 16u;
+    uint32_t fmt = opaque ? 0x85000000u : 0x87000000u;
+    uint32_t payload_len = wb * hb * bpe;
+    if (64u + payload_len > out_cap) return -2;
+
+    /* 64-byte Vita GXT header (GXT\0, v1.0000003, 1 texture, swizzled 0xa0000000) */
+    memset(out_gxt, 0, 64u);
+    wr32(out_gxt + 0, 0x00545847u);
+    wr32(out_gxt + 4, 0x10000003u);
+    wr32(out_gxt + 8, 1u);
+    wr32(out_gxt + 12, 64u);
+    wr32(out_gxt + 16, payload_len);
+    wr32(out_gxt + 32, 64u);
+    wr32(out_gxt + 36, payload_len);
+    wr32(out_gxt + 40, 0xffffffffu);
+    wr32(out_gxt + 44, 0u);
+    wr32(out_gxt + 48, 0xa0000000u);
+    wr32(out_gxt + 52, fmt);
+    wr16(out_gxt + 56, (uint16_t)w);
+    wr16(out_gxt + 58, (uint16_t)h);
+    out_gxt[60] = 1u;
+
+    uint8_t *payload = out_gxt + 64u;
+    /* Keep (w+4, h+4) bilinear clamp guard band; zero unreachable POT dead blocks */
+    uint32_t gw = (w + 4u) < bw ? (w + 4u) : bw;
+    uint32_t gh = (h + 4u) < bh ? (h + 4u) : bh;
+    uint32_t tile = wb < hb ? wb : hb;
+
+    for (uint32_t by = 0; by < hb; ++by) {
+        for (uint32_t bx = 0; bx < wb; ++bx) {
+            uint32_t m = ((bx / tile) + (by / tile) * (wb / tile)) * tile * tile
+                       + (morton_spread(bx % tile) << 1) + morton_spread(by % tile);
+            uint8_t *dst_blk = payload + (size_t)m * bpe;
+            if (bx * 4u >= gw || by * 4u >= gh) {
+                memset(dst_blk, 0, bpe);
+                continue;
+            }
+            uint8_t block_px[64];
+            for (uint32_t py = 0; py < 4u; ++py) {
+                uint32_t sy = by * 4u + py;
+                if (sy >= h) sy = h - 1u;
+                const uint8_t *srow = rgba + (size_t)sy * w * 4u;
+                for (uint32_t px = 0; px < 4u; ++px) {
+                    uint32_t sx = bx * 4u + px;
+                    if (sx >= w) sx = w - 1u;
+                    memcpy(block_px + (py * 4u + px) * 4u, srow + (size_t)sx * 4u, 4u);
+                }
+            }
+            if (opaque) {
+                encode_dxt_rgb_block(block_px, 0, dst_blk);
+            } else {
+                encode_dxt5_alpha_block(block_px, dst_blk);
+                encode_dxt_rgb_block(block_px, 1, dst_blk + 8);
+            }
+        }
+    }
+    if (out_fmt) *out_fmt = fmt;
+    return (int32_t)(64u + payload_len);
 }

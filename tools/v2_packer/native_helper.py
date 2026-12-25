@@ -42,7 +42,7 @@ def ensure_libv2tool(force_rebuild: bool = False) -> Path:
     if not cc:
         raise RuntimeError("C compiler (clang/gcc/cc) not found in PATH; set CC to compile libv2tool.c")
     shared_flag = "-dynamiclib" if sys.platform == "darwin" else "-shared"
-    cmd = [cc, "-O3", "-fPIC", shared_flag, str(src), "-o", str(out)]
+    cmd = [cc, "-O3", "-fPIC", shared_flag, str(src), "-o", str(out), "-lm"]
     seen = set()
     for flag in _pkg_flags("liblz4") + _pkg_flags("libzstd"):
         # pkg-config uses liblz4/libzstd while brew prefix uses lz4/zstd
@@ -108,4 +108,28 @@ def load_libv2tool(force_rebuild: bool = False) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int16), ctypes.c_uint32, ctypes.c_uint32,
     ]
     lib.v2_decode_dsp_channel.restype = None
+
+    lib.v2_tegra_deswizzle.argtypes = [
+        ctypes.c_char_p, ctypes.c_uint32,
+        ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    lib.v2_tegra_deswizzle.restype = ctypes.c_int32
+
+    lib.v2_decode_bc4.argtypes = [
+        ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p,
+    ]
+    lib.v2_decode_bc4.restype = None
+
+    lib.v2_resize_lanczos3_rgba.argtypes = [
+        ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    lib.v2_resize_lanczos3_rgba.restype = ctypes.c_int32
+
+    lib.v2_encode_gxt_dxt.argtypes = [
+        ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int,
+        ctypes.c_char_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.v2_encode_gxt_dxt.restype = ctypes.c_int32
     return lib

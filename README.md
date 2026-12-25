@@ -5,7 +5,7 @@
 > **V2 均衡极速版核心改动**（100% 保留原生 540p 分辨率、0 PVRTC2、原始 `voice.mrg`/`bgm.mrg`/`movie/` 及 EN/ZC/JA 三语）：
 > - **体积缩减 `-53.11%`**：3 卷 `4,516.43 MiB` → 2 卷 `2,117.62 MiB`（`KDP1` 4×4 DXT 块差分 + LZ4-9/Field-Planar Zstd-19 + `KRED` 跨库重定向 + `KATL` v2/`KREF` UI 去重 + `KSEMRG1` Opus/PCM16 音效库 + 1-Base GPU 1D LUT 调色去重）。
 > - **PS Vita 运行时提速**：Cortex-A9 NEON 反平面解包、零显存单遍 `fs_sprite_graded`/`fs_grade_lut` 调色着色器、全库 36,116 张纹理 `KCOV` 稀疏透明裁剪、Core 1 持久化优先队列 I/O 与 Fast-Skip 去帧边界空转。
-> - **离线重打包与校验工具**：见 [tools/v2_packer/README.md](tools/v2_packer/README.md)（支持从 1.23 HQ 资源无损重打包并执行 8 门禁比特级验收）。
+> - **离线制作与重打包工具**：见 [tools/v2_packer/README.md](tools/v2_packer/README.md) — 支持 **Switch 原版 NSP（v0 + 1.02 + 澄空 MOD）一步直出 V2 均衡极速版**（`build_from_switch.py`，含纯 C 关联 Alpha Lanczos3 + 感知加权 BC1/BC3 编码，0 PVRTC2，自动同步生成三语补充包），也支持从已有 1.23 HQ 包无损重打包（`build_v2_assets.py` + 8 门禁比特级校验）。
 > - **Vita3K 实测**：Scene 0/1 稳跑 `59.8 FPS`；Scene 38（`5B_14` 27 层魔术战蓄力高潮）实时播放 `59.7–59.8 FPS`；Scene 38 全章（14,830 条指令）→ Scene 39（`pc=5,097`）150 秒极限快进压测 **0 panic、0 资源失败、0 调色回退、0 音频欠载**。
 
 ---
