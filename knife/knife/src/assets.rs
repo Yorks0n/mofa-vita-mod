@@ -777,6 +777,13 @@ impl Assets {
                             .and_then(|bytes| Self::prebaked_story_gxt(ByteView::owned(bytes), archive, index, &job.name));
                         return Some(Decoded { demanded:job.demanded,key:job.key,name:job.name,strip:job.strip,pixels });
                     }
+                    if job.grade.cpu() && !job.grade.raw && job.strip.is_none()
+                        && let Some((archive, index, _)) = Self::native_preview_locator(&archives, &job.name, Bake::NONE, None)
+                    {
+                        let pixels = archive.read_bounded(index, PREFETCH_ENCODED_CAP)
+                            .and_then(|bytes| Self::decode_shared_data_pixels(ByteView::owned(bytes), archive, index, &job.name, job.grade, None, Some(PREFETCH_RGBA_CAP)));
+                        return Some(Decoded { demanded:job.demanded,key:job.key,name:job.name,strip:job.strip,pixels });
+                    }
                     if let Some((archive, index)) = Self::primary_image_locator(&archives, &job.name)
                         && let Some(variant) = Self::story_variant(&archive, index, job.grade, job.strip)
                     {
@@ -1339,18 +1346,80 @@ impl Assets {
         Ok(ready)
     }
 
+    #[cfg(any(target_os = "vita", test))]
+    fn gpu_lut_uses_base(gpu_lut: bool, grade: Bake, has_exact_variant: bool) -> bool {
+        gpu_lut && grade.cpu() && !grade.raw && !has_exact_variant
+    }
+
+    #[cfg(target_os = "vita")]
+    fn vita_effective_prefetch_bake(&self, r: &Renderer, name: &str, bake: Bake) -> Bake {
+        let (resolved, grade, _) = Self::image_key(name, bake);
+        let gpu_lut = r.sprite_graded_shader_available() && r.grade_lut_shader_available();
+        if Self::gpu_lut_uses_base(gpu_lut, grade, self.has_exact_graded_variant(&resolved, grade)) {
+            Bake::NONE
+        } else {
+            grade
+        }
+    }
+
+    /// Materialize a zero-VRAM GPU-graded wrapper once its `Bake::NONE` base is
+    /// already cached so `image_cached(name, bake)` becomes true for save previews
+    /// and lookahead windows without triggering any I/O or GPU allocation.
+    #[cfg(target_os = "vita")]
+    fn vita_materialize_gpu_graded(&mut self, r: &Renderer, name: &str, bake: Bake) -> bool {
+        let (resolved, grade, key) = Self::image_key(name, bake);
+        if self.images.get(&key).is_some_and(Option::is_some) {
+            return true;
+        }
+        if !grade.cpu() || self.vita_effective_prefetch_bake(r, &resolved, grade) != Bake::NONE {
+            return false;
+        }
+        let (_, _, base_key) = Self::image_key(&resolved, Bake::NONE);
+        let Some(base) = self.images.get(&base_key).and_then(Option::as_ref).cloned() else {
+            return false;
+        };
+        let graded = Arc::new(Image {
+            tex: knife_render::GpuTexture::with_grade_params(&base.tex, grade.gpu_params()),
+            width: base.width,
+            height: base.height,
+            center_x: base.center_x,
+            center_y: base.center_y,
+            level: base.level,
+            no_shake: base.no_shake,
+        });
+        self.image_cache.touch(&key);
+        self.images.insert(key, Some(graded));
+        true
+    }
+
     /// One speculative upload per update, before motion/rendering. Real demand
     /// joins an active decode through image_graded instead of starting a duplicate.
     #[cfg(target_os = "vita")]
     pub fn prefetch_window(&mut self, r: &Renderer, wanted: &[(String, Bake)], preview: &[(String, Bake)],
         story_priority: Option<(usize, bool)>,
     ) {
-        let keys: Vec<_> = wanted.iter().take(32)
-            .map(|(name, bake)| Self::image_key(name, *bake).2).collect();
+        let effective_wanted: Vec<(String, Bake, Bake, String)> = wanted.iter().take(32)
+            .map(|(name, bake)| {
+                let eff = self.vita_effective_prefetch_bake(r, name, *bake);
+                let eff_key = Self::image_key(name, eff).2;
+                (name.clone(), *bake, eff, eff_key)
+            })
+            .collect();
+        let keys: Vec<_> = effective_wanted.iter().map(|(_, _, _, key)| key.clone()).collect();
         self.image_skipped.retain(|key| keys.contains(key));
-        let allow_prefetch = story_priority.is_none_or(|(_, audio_safe)| audio_safe && !self.cpu_cache_pressure.get());
+        let allow_prefetch = story_priority.is_none_or(|(story_count, audio_safe)| {
+            audio_safe && (!self.cpu_cache_pressure.get() || (story_count == 0 && !preview.is_empty()))
+        });
         if let Some(worker) = &self.image_worker {
             if !worker.retain_prefetch_window(self.image_context, &keys, allow_prefetch) {return;}
+        }
+        for (name, bake, eff, _) in &effective_wanted {
+            if *bake != *eff {
+                self.vita_materialize_gpu_graded(r, name, *bake);
+            }
+        }
+        for (name, bake) in preview {
+            self.vita_materialize_gpu_graded(r, name, *bake);
         }
         if !allow_prefetch { return; }
         let story_ready = story_priority.is_none_or(|(count, _)| wanted.iter().take(count)
@@ -1358,9 +1427,9 @@ impl Assets {
         if story_ready && !self.cpu_cache_pressure.get()
             && knife_perf::optimizations::enabled(knife_perf::optimizations::SHARED_ATLAS) {
             let archives = self.image_archives();
-            for (name,bake) in wanted.iter().take(story_priority.map_or(32, |(count, _)| count)) {
-                let (resolved, grade, _) = Self::image_key(name,*bake);
-                if !resolved.starts_with(THUMB) && self.image_cached(name,*bake)
+            for (name, bake, eff, _) in effective_wanted.iter().take(story_priority.map_or(32, |(count, _)| count)) {
+                let (resolved, grade, _) = Self::image_key(name, *eff);
+                if !resolved.starts_with(THUMB) && self.image_cached(name, *bake)
                     && let Some((archive,index)) = Self::primary_image_locator(&archives,&resolved) {
                     let selected = Self::story_variant(&archive, index, grade, self.strip(&resolved)).unwrap_or(index);
                     if story_priority.is_some() {
@@ -1381,33 +1450,48 @@ impl Assets {
         let mut uploaded = false;
         if let Some((key, decoded)) = ready {
             if let Some(decoded) = decoded {
-                self.finish_decoded(r, decoded);
-                uploaded = true;
+                if decoded.pixels.is_ok() {
+                    self.finish_decoded(r, decoded);
+                    uploaded = true;
+                } else {
+                    if let Err(error) = decoded.pixels {
+                        tracing::warn!("prefetch image {}: {error:#}", decoded.name);
+                    }
+                    self.image_perf.skipped += 1;
+                    self.image_skipped.insert(key);
+                }
             } else {
                 self.image_perf.skipped += 1;
                 self.image_skipped.insert(key);
             }
         }
+        if uploaded {
+            for (name, bake, eff, _) in &effective_wanted {
+                if *bake != *eff {
+                    self.vita_materialize_gpu_graded(r, name, *bake);
+                }
+            }
+            for (name, bake) in preview {
+                self.vita_materialize_gpu_graded(r, name, *bake);
+            }
+        }
         // A thumbnail rejected by the worker cap must not leave its save slot
         // waiting forever. Resolve at most one through the demand path.
-        if !uploaded && let Some((name, bake)) = preview.iter().find(|(name, bake)| {
-            !self.image_cached(name, *bake) && (self.image_worker.as_ref().is_none_or(|w| !w.is_running())
-                || self.image_skipped.contains(&Self::image_key(name, *bake).2))
+        if !uploaded && let Some((name, bake, eff_key)) = preview.iter().find_map(|(name, bake)| {
+            if self.image_cached(name, *bake) { return None; }
+            let eff = self.vita_effective_prefetch_bake(r, name, *bake);
+            let eff_key = Self::image_key(name, eff).2;
+            let retry = self.image_worker.as_ref().is_none_or(|w| !w.is_running())
+                || self.image_skipped.contains(&eff_key);
+            retry.then_some((name, *bake, eff_key))
         }) {
-            self.image_graded(r, name, *bake);
+            self.image_skipped.remove(&eff_key);
+            self.image_graded(r, name, bake);
         }
         if let Some(worker) = &self.image_worker {
-            let gpu_lut = r.sprite_graded_shader_available() && r.grade_lut_shader_available();
-            for (name, bake) in wanted.iter().take(32) {
-                let effective_bake = if gpu_lut && bake.cpu() && !bake.raw
-                    && !self.has_exact_graded_variant(&name.to_ascii_uppercase(), *bake)
-                {
-                    Bake::NONE
-                } else {
-                    *bake
-                };
-                if self.image_cached(name, effective_bake) { continue; }
-                let (name, grade, key) = Self::image_key(name, effective_bake);
+            for (name, _, eff, _) in &effective_wanted {
+                if self.image_cached(name, *eff) { continue; }
+                let (name, grade, key) = Self::image_key(name, *eff);
                 let strip = self.strip(&name);
                 if !worker.request(key.clone(), ImageJob { initial:None,demanded:false,rebake:false,motion:false,key,name,grade,strip }) { break; }
             }
@@ -1463,8 +1547,11 @@ impl Assets {
         let pixels = pixels.with_context(|| format!("decoding image {name}"))?;
         #[cfg(target_os = "vita")]
         if name.starts_with(THUMB) {
+            let mut seen = std::collections::HashSet::new();
             let used = self.images.iter().filter(|(key, _)| key.starts_with(THUMB))
-                .filter_map(|(_, image)| image.as_ref()).try_fold(0usize, |total, image|
+                .filter_map(|(_, image)| image.as_ref())
+                .filter(|image| seen.insert(image.tex.render_identity().0))
+                .try_fold(0usize, |total, image|
                     r.vita_texture_allocation_bytes(&image.tex).map(|bytes| total + bytes))?;
             // Allow an entire PoT BC3 backing when only the physical size is
             // available. The registration below keeps the actual block size.
@@ -1596,7 +1683,7 @@ impl Assets {
     pub fn vita_preview_opaque(&self, name: &str, grade: Bake) -> bool {
         let strip = self.strip(name);
         Self::native_preview_locator(self.save_thumbs.as_slice(), name, grade, strip)
-            .or_else(|| if grade.grade != 0 {
+            .or_else(|| if grade.cpu() && !grade.raw {
                 Self::native_preview_locator(self.save_thumbs.as_slice(), name, Bake::NONE, strip)
             } else { None })
             .is_some_and(|(_, _, opaque)| opaque)
@@ -1662,6 +1749,13 @@ impl Assets {
         if let Some((archive, index, _)) = Self::native_preview_locator(archives, name, grade, strip) {
             let data = ByteView::owned(archive.read(index)?);
             return Self::prebaked_story_gxt(data, archive, index, name);
+        }
+        #[cfg(target_os = "vita")]
+        if grade.cpu() && !grade.raw && strip.is_none()
+            && let Some((archive, index, _)) = Self::native_preview_locator(archives, name, Bake::NONE, None)
+        {
+            let data = ByteView::owned(archive.read(index)?);
+            return Self::decode_shared_data_pixels(data, archive, index, name, grade, None, None);
         }
         #[cfg(all(not(target_os = "vita"), debug_assertions))]
         if knife_render::vita_capture_colors()
@@ -1745,6 +1839,10 @@ impl Assets {
         let (archive, index, variant) = if let Some((archive, index, _)) =
             Self::native_preview_locator(archives, name, grade, strip) {
             (archive, index, Some(index))
+        } else if grade.cpu() && !grade.raw && strip.is_none()
+            && let Some((archive, index, _)) = Self::native_preview_locator(archives, name, Bake::NONE, None)
+        {
+            (archive, index, None)
         } else {
             let (archive, index) = Self::primary_image_locator(archives, name).context("not found")?;
             let variant = Self::story_variant(&archive, index, grade, strip);
@@ -3215,8 +3313,16 @@ mod compact_image_tests {
         let st = knife_core::format::archive::Archive::open_file_with_limits(
             &root, "savethumb", knife_core::format::archive::ArchiveLimits::VITA,
         ).unwrap();
-        let thumb0 = st.read(0).unwrap();
-        assert!(knife_core::format::compact::parse(&thumb0).is_ok());
+        let mut st_checked = 0usize;
+        for idx in (0..st.entries().len()).step_by(97) {
+            let plan = st.read_plan(idx).unwrap();
+            let bytes = st.read_bounded_lengths(idx, plan.stored_bytes, plan.decoded_bytes).unwrap();
+            assert_eq!(bytes.len(), plan.decoded_bytes, "savethumb plan mismatch at {idx}");
+            let img = knife_core::format::compact::parse(&bytes).unwrap();
+            assert_eq!(img.encoding, knife_core::format::compact::Encoding::GxtNativeUnorm);
+            st_checked += 1;
+        }
+        assert!(st_checked > 100, "must verify >100 savethumb entries via bounded plan");
         let ui = knife_core::format::archive::Archive::open_file_with_limits(
             &root, "allui", knife_core::format::archive::ArchiveLimits::VITA,
         ).unwrap();
@@ -3231,8 +3337,24 @@ mod compact_image_tests {
             let decoded = ui.read_direct_range(idx, off, first.len()).unwrap();
             assert!(knife_core::format::compact::parse(&decoded).is_ok());
         }
-        println!("LIVE V2 RUST GATE PASS: kcov={} streams={} waves={} kdp={} kred={}",
-            kcov.len(), decoded_streams, decoded_waves, kdp_checked, kred_found);
+        println!("LIVE V2 RUST GATE PASS: kcov={} streams={} waves={} kdp={} kred={} savethumb={}",
+            kcov.len(), decoded_streams, decoded_waves, kdp_checked, kred_found, st_checked);
+    }
+
+    #[test]
+    fn gpu_lut_prefetch_routes_graded_thumbnails_to_base_key() {
+        let graded = crate::grade::Bake { grade: 4, bright: 1.0, contrast: 1.0, raw: false };
+        let toned = crate::grade::Bake { grade: 0, bright: 0.75, contrast: 1.1, raw: false };
+        assert!(super::Assets::gpu_lut_uses_base(true, graded, false));
+        assert!(super::Assets::gpu_lut_uses_base(true, toned, false));
+        assert!(!super::Assets::gpu_lut_uses_base(true, graded, true));
+        assert!(!super::Assets::gpu_lut_uses_base(true, crate::grade::Bake::NONE, false));
+        assert!(!super::Assets::gpu_lut_uses_base(true, crate::grade::Bake::RAW, false));
+        assert!(!super::Assets::gpu_lut_uses_base(false, graded, false));
+
+        let (_, _, graded_key) = super::Assets::image_key("THUMIMG0104", graded);
+        let (_, _, base_key) = super::Assets::image_key("THUMIMG0104", crate::grade::Bake::NONE);
+        assert_ne!(graded_key, base_key, "graded and base keys differ so worker window must use effective key");
     }
 }
 

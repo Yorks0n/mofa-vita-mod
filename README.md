@@ -6,7 +6,7 @@
 > - **体积缩减 `-53.11%`**：3 卷 `4,516.43 MiB` → 2 卷 `2,117.62 MiB`（`KDP1` 4×4 DXT 块差分 + LZ4-9/Field-Planar Zstd-19 + `KRED` 跨库重定向 + `KATL` v2/`KREF` UI 去重 + `KSEMRG1` Opus/PCM16 音效库 + 1-Base GPU 1D LUT 调色去重）。
 > - **PS Vita 运行时提速**：Cortex-A9 NEON 反平面解包、零显存单遍 `fs_sprite_graded`/`fs_grade_lut` 调色着色器、全库 36,116 张纹理 `KCOV` 稀疏透明裁剪、Core 1 持久化优先队列 I/O 与 Fast-Skip 去帧边界空转。
 > - **离线制作与重打包工具**：见 [tools/v2_packer/README.md](tools/v2_packer/README.md) — 支持 **Switch 原版 NSP（v0 + 1.02 + 澄空 MOD）一步直出 V2 均衡极速版**（`build_from_switch.py`，含纯 C 关联 Alpha Lanczos3 + 感知加权 BC1/BC3 编码，0 PVRTC2，自动同步生成三语补充包），也支持从已有 1.23 HQ 包无损重打包（`build_v2_assets.py` + 8 门禁比特级校验）。
-> - **Vita3K 实测**：Scene 0/1 稳跑 `59.8 FPS`；Scene 38（`5B_14` 27 层魔术战蓄力高潮）实时播放 `59.7–59.8 FPS`；Scene 38 全章（14,830 条指令）→ Scene 39（`pc=5,097`）150 秒极限快进压测 **0 panic、0 资源失败、0 调色回退、0 音频欠载**。
+> - **Vita3K 全篇快进实测**：全主线 **14/14 章 PASS**（含 OPENING 片头、Ch05B / Ch12 高密战斗、Ch08 巨型音效、Ch13 结局 ED 回归标题）、全番外 **5/5 单元 PASS**、侦探番外 WIK 69 场景无崩溃/无卡死/无资源失败；已修复大体积 `KSEMRG1` Opus 音效 newlib 堆碎片 OOM 与 V2 `savethumb` GPU LUT 存档缩略图预取死锁，Release VPK 见 GitHub Releases。
 
 ---
 
