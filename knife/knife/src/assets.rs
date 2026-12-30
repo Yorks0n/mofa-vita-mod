@@ -777,11 +777,9 @@ impl Assets {
                             .and_then(|bytes| Self::prebaked_story_gxt(ByteView::owned(bytes), archive, index, &job.name));
                         return Some(Decoded { demanded:job.demanded,key:job.key,name:job.name,strip:job.strip,pixels });
                     }
-                    if job.grade.cpu() && !job.grade.raw && job.strip.is_none()
-                        && let Some((archive, index, _)) = Self::native_preview_locator(&archives, &job.name, Bake::NONE, None)
-                    {
+                    if let Some((archive, index, _)) = Self::native_preview_locator(&archives, &job.name, Bake::NONE, None) {
                         let pixels = archive.read_bounded(index, PREFETCH_ENCODED_CAP)
-                            .and_then(|bytes| Self::decode_shared_data_pixels(ByteView::owned(bytes), archive, index, &job.name, job.grade, None, Some(PREFETCH_RGBA_CAP)));
+                            .and_then(|bytes| Self::decode_shared_data_pixels(ByteView::owned(bytes), archive, index, &job.name, job.grade, job.strip, Some(PREFETCH_RGBA_CAP)));
                         return Some(Decoded { demanded:job.demanded,key:job.key,name:job.name,strip:job.strip,pixels });
                     }
                     if let Some((archive, index)) = Self::primary_image_locator(&archives, &job.name)
@@ -1653,7 +1651,7 @@ impl Assets {
         self.image_cache.retain_keys(|key| self.images.contains_key(key));
     }
 
-    #[cfg(target_os = "vita")]
+    #[cfg(any(target_os = "vita", test))]
     fn native_preview_locator(archives: &[Arc<Archive>], name: &str, grade: Bake,
         strip: Option<(usize, usize)>) -> Option<(Arc<Archive>, usize, bool)>
     {
@@ -1664,6 +1662,22 @@ impl Assets {
             archive.find_stem(&format!("{prefix}{:02X}{stem}", grade.grade))
                 .map(|index| (archive.clone(), index, opaque))
         })
+    }
+
+    /// Resolve a `THUMB:` preview source from `savethumb`: direct prebaked GXT
+    /// (`prebaked = true`) when exact grade and no strip/raw decode is needed,
+    /// otherwise CPU-decoded from the base grade=00 `savethumb` entry
+    /// (`prebaked = false`) instead of falling back to pruned legacy `jallpac`
+    /// thumbnail slots.
+    #[cfg(any(target_os = "vita", test))]
+    fn preview_source_locator(archives: &[Arc<Archive>], name: &str, grade: Bake,
+        strip: Option<(usize, usize)>) -> Option<(Arc<Archive>, usize, bool)>
+    {
+        if let Some((archive, index, _)) = Self::native_preview_locator(archives, name, grade, strip) {
+            return Some((archive, index, true));
+        }
+        Self::native_preview_locator(archives, name, Bake::NONE, None)
+            .map(|(archive, index, _)| (archive, index, false))
     }
 
     #[cfg(target_os = "vita")]
@@ -1736,26 +1750,49 @@ impl Assets {
     /// The (strip, strip count) an image draws: a language-strip image (overseas ImageInfo +67 bit 1) stacks
     /// one copy per language, and a layer draws the game language's (sub_374F0 / sub_375D0 source rectangle
     /// `[0, language * h / n, w, h / n]`, n = sub_9A700).
+    ///
+    /// Under the compact bilingual profile (`language_profile.is_some()`), only `allpacml` / `allpachdml`
+    /// full-size entries were slimmed from 4 strips to 2 (`en`, `zc`); `savethumb` thumbnails and `jallpac`
+    /// language-strip images (`IMG0000`, `IMG6028..IMG6031`) retain all 4 original Switch strips
+    /// (`0=ja, 1=en, 2=zc, 3=zt`).
     fn strip(&self, name: &str) -> Option<(usize, usize)> {
         let base = name.strip_prefix(THUMB).unwrap_or(name);
         let i = self.image_index_of(base)?;
-        self.tables.images.get(i).filter(|im| im.language_strips).map(|_| self.language_strip())
+        if !self.tables.images.get(i).is_some_and(|im| im.language_strips) {
+            return None;
+        }
+        Some(Self::resolve_language_strip(
+            self.language_profile.is_some(),
+            name.starts_with(THUMB) || self.allpac.find_stem(base).is_some(),
+            self.language,
+            self.language_strip(),
+        ))
+    }
+
+    fn resolve_language_strip(
+        bilingual_profile: bool,
+        four_strip_archive: bool,
+        language: usize,
+        profile_strip: (usize, usize),
+    ) -> (usize, usize) {
+        if bilingual_profile && four_strip_archive {
+            (language.min(3), 4)
+        } else {
+            profile_strip
+        }
     }
 
     /// The CPU side of an image load (no renderer needed): archive read, BNTX parse or image decode, grade, and
     /// the language strip.
     fn decode_pixels(archives: &[Arc<Archive>], name: &str, grade: Bake, strip: Option<(usize, usize)>) -> Result<Pixels> {
         #[cfg(target_os = "vita")]
-        if let Some((archive, index, _)) = Self::native_preview_locator(archives, name, grade, strip) {
+        if let Some((archive, index, prebaked)) = Self::preview_source_locator(archives, name, grade, strip) {
             let data = ByteView::owned(archive.read(index)?);
-            return Self::prebaked_story_gxt(data, archive, index, name);
-        }
-        #[cfg(target_os = "vita")]
-        if grade.cpu() && !grade.raw && strip.is_none()
-            && let Some((archive, index, _)) = Self::native_preview_locator(archives, name, Bake::NONE, None)
-        {
-            let data = ByteView::owned(archive.read(index)?);
-            return Self::decode_shared_data_pixels(data, archive, index, name, grade, None, None);
+            return if prebaked {
+                Self::prebaked_story_gxt(data, archive, index, name)
+            } else {
+                Self::decode_shared_data_pixels(data, archive, index, name, grade, strip, None)
+            };
         }
         #[cfg(all(not(target_os = "vita"), debug_assertions))]
         if knife_render::vita_capture_colors()
@@ -1836,13 +1873,10 @@ impl Assets {
     #[cfg(target_os = "vita")]
     fn decode_source(cache: &atlas_cache::AtlasCache, archives: &[Arc<Archive>], allpac: Option<&Arc<Archive>>,
         name: &str, grade: Bake, strip: Option<(usize, usize)>, cap: Option<(usize,usize)>, worker_progress:bool) -> Result<Pixels> {
-        let (archive, index, variant) = if let Some((archive, index, _)) =
-            Self::native_preview_locator(archives, name, grade, strip) {
-            (archive, index, Some(index))
-        } else if grade.cpu() && !grade.raw && strip.is_none()
-            && let Some((archive, index, _)) = Self::native_preview_locator(archives, name, Bake::NONE, None)
+        let (archive, index, variant) = if let Some((archive, index, prebaked)) =
+            Self::preview_source_locator(archives, name, grade, strip)
         {
-            (archive, index, None)
+            (archive, index, prebaked.then_some(index))
         } else {
             let (archive, index) = Self::primary_image_locator(archives, name).context("not found")?;
             let variant = Self::story_variant(&archive, index, grade, strip);
@@ -3310,9 +3344,11 @@ mod compact_image_tests {
             }
         }
         assert_eq!(kred_found, 10, "jallpachd KRED redirects must resolve in jallpac");
-        let st = knife_core::format::archive::Archive::open_file_with_limits(
-            &root, "savethumb", knife_core::format::archive::ArchiveLimits::VITA,
-        ).unwrap();
+        let st = std::sync::Arc::new(
+            knife_core::format::archive::Archive::open_file_with_limits(
+                &root, "savethumb", knife_core::format::archive::ArchiveLimits::VITA,
+            ).unwrap(),
+        );
         let mut st_checked = 0usize;
         for idx in (0..st.entries().len()).step_by(97) {
             let plan = st.read_plan(idx).unwrap();
@@ -3323,6 +3359,33 @@ mod compact_image_tests {
             st_checked += 1;
         }
         assert!(st_checked > 100, "must verify >100 savethumb entries via bounded plan");
+        // 5. TeaTime / act-end language-strip thumbnails must resolve from savethumb
+        //    (CPU 4-strip decode) rather than falling back to pruned 0-byte jallpac slots.
+        let preview_archives = vec![st.clone()];
+        let graded = crate::grade::Bake { grade: 4, bright: 1.0, contrast: 1.0, raw: false };
+        for stem in ["IMG6028", "IMG6029", "IMG6030", "IMG6031", "IMG0000", "IMG0409"] {
+            let name = format!("{}{stem}", super::THUMB);
+            let strip = Some((2usize, 4usize));
+            assert!(super::Assets::native_preview_locator(&preview_archives, &name, crate::grade::Bake::NONE, strip).is_none());
+            for bake in [crate::grade::Bake::NONE, graded] {
+                let (arch, idx, prebaked) = super::Assets::preview_source_locator(&preview_archives, &name, bake, strip)
+                    .unwrap_or_else(|| panic!("savethumb fallback missing for {name} ({bake:?})"));
+                assert_eq!(arch.name, "savethumb");
+                assert!(!prebaked, "language-strip thumbnail must route through CPU strip decode");
+                let data = arch.read(idx).unwrap();
+                let img = knife_core::format::compact::parse(&data).unwrap();
+                assert_eq!(img.encoding, knife_core::format::compact::Encoding::GxtNativeUnorm);
+                let (w, h) = knife_core::format::gxt_decode::dimensions(img.payload).unwrap();
+                assert!(h >= 4, "{stem} savethumb height {h} too small for 4 strips");
+                for lang in 0..4 {
+                    let top = h as usize * lang / 4;
+                    let rows = h as usize / 4;
+                    let (dw, dh, px) = knife_core::format::gxt_decode::rgba8_rows(img.payload, top, rows, 4 * 960 * 1080).unwrap();
+                    assert_eq!((dw, dh), (w, rows as u32));
+                    assert_eq!(px.len(), (dw * dh * 4) as usize);
+                }
+            }
+        }
         let ui = knife_core::format::archive::Archive::open_file_with_limits(
             &root, "allui", knife_core::format::archive::ArchiveLimits::VITA,
         ).unwrap();
@@ -3355,6 +3418,18 @@ mod compact_image_tests {
         let (_, _, graded_key) = super::Assets::image_key("THUMIMG0104", graded);
         let (_, _, base_key) = super::Assets::image_key("THUMIMG0104", crate::grade::Bake::NONE);
         assert_ne!(graded_key, base_key, "graded and base keys differ so worker window must use effective key");
+    }
+
+    #[test]
+    fn bilingual_four_strip_archives_select_original_switch_strip() {
+        // savethumb and jallpac retain 4 original strips (0=JA, 1=EN, 2=ZC, 3=ZT)
+        // under the bilingual profile, while allpacml full-size uses 2 (0=EN, 1=ZC).
+        assert_eq!(super::Assets::resolve_language_strip(true, true, 0, (0, 2)), (0, 4));
+        assert_eq!(super::Assets::resolve_language_strip(true, true, 1, (0, 2)), (1, 4));
+        assert_eq!(super::Assets::resolve_language_strip(true, true, 2, (1, 2)), (2, 4));
+        assert_eq!(super::Assets::resolve_language_strip(true, false, 1, (0, 2)), (0, 2));
+        assert_eq!(super::Assets::resolve_language_strip(true, false, 2, (1, 2)), (1, 2));
+        assert_eq!(super::Assets::resolve_language_strip(false, true, 2, (2, 4)), (2, 4));
     }
 }
 
